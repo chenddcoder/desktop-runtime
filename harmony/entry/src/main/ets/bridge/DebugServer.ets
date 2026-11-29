@@ -120,7 +120,9 @@ function queryOf(query: string, key: string): string {
     const eq = parts[i].indexOf('=');
     const k = eq >= 0 ? parts[i].substring(0, eq) : parts[i];
     if (k === key) {
-      const v = eq >= 0 ? parts[i].substring(eq + 1) : '';
+      const raw = eq >= 0 ? parts[i].substring(eq + 1) : '';
+      // `+` 在 query 里是空格（curl --data-urlencode / 表单都这么编），decodeURIComponent 不认
+      const v = raw.split('+').join(' ');
       try {
         return decodeURIComponent(v);
       } catch (e) {
@@ -301,6 +303,11 @@ export class DebugServer {
     const route = q >= 0 ? path.substring(0, q) : path;
     const query = q >= 0 ? path.substring(q + 1) : '';
 
+    if (route === '/debug/ping') {
+      this.writeText(client, 200, 'application/json; charset=utf-8',
+        `{"ok":true,"t":${Date.now()},"port":${this.port}}`);
+      return;
+    }
     if (route === '/debug/mcp') {
       const on = queryOf(query, 'on');
       if (on === '1' || on === 'true' || on === '0' || on === 'false') {
@@ -323,11 +330,6 @@ export class DebugServer {
     if (!this.enabled) {
       this.writeText(client, 403, 'application/json; charset=utf-8',
         '{"ok":false,"error":"debug disabled","hint":"GET /debug/mcp?on=1 打开"}');
-      return;
-    }
-    if (route === '/debug/ping') {
-      this.writeText(client, 200, 'application/json; charset=utf-8',
-        `{"ok":true,"t":${Date.now()},"port":${this.port}}`);
       return;
     }
     if (route === '/debug/log') {
