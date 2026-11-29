@@ -1,5 +1,6 @@
 import { socket } from '@kit.NetworkKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
+import { dlog } from './DebugLog';
 
 const DOMAIN = 0x0000;
 const TAG = 'ToupingPad';
@@ -126,6 +127,8 @@ export class PadUdp {
   private lastSeq: number = -1;
   private target: string = '';
   private error: string = '';
+  /** 上次把 ping 写进调试环的时刻：手机 1.5s 一个 ping，不节流会刷爆日志 */
+  private lastPingLog: number = 0;
   /**
    * 事件出口：由页面注入。
    * ⛔ 不要在这里直接持有 WebviewController —— 这一层要能在没有 UI 的单测里跑。
@@ -182,10 +185,12 @@ export class PadUdp {
       this.running = true;
       this.error = '';
       hilog.info(DOMAIN, TAG, 'pad udp listening on %{public}d', p);
+      dlog('pad', `listening on ${p}`);
       return this.info();
     }
     this.error = lastErr || 'no port available';
     this.running = false;
+    dlog('err', `pad bind failed: ${this.error}`);
     return { ok: false, port: 0, target: this.target, error: this.error };
   }
 
@@ -208,12 +213,18 @@ export class PadUdp {
     // 探活：只回执，不碰按键（手机用它判「这台电视在不在听」）
     // 第 3 段 = 支持的座位数，新手机据此决定能不能选 2P（缺这段就是老电视）
     if (text.trim().toLowerCase() === 'ping') {
+      const now = Date.now();
+      if (now - this.lastPingLog > 5000) {
+        this.lastPingLog = now;
+        dlog('pad', `ping from ${peer.address}:${peer.port} -> ack,-1,2`);
+      }
       this.reply(udp, 'ack,-1,2', peer);
       return;
     }
     const parsed = parsePacket(text);
     if (parsed === null) {
       this.dropped += 1;
+      dlog('err', `bad pad packet: ${text.trim()}`);
       return;
     }
     const seq = parsed[0];
@@ -240,6 +251,8 @@ export class PadUdp {
       return;
     }
     this.applied += 1;
+    // 端到端排查的关键一行：哪个座位、什么位图、序号多少（SELECT=4、START=8）
+    dlog('pad', `seat=${seat} mask=${mask} seq=${seq}`);
     this.emit('pad://input', JSON.stringify({ mask: mask, bits: bitsOf(mask), seq: seq, seat: seat }));
   }
 

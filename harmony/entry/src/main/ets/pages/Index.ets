@@ -5,6 +5,8 @@ import { common } from '@kit.AbilityKit';
 import { InvokeRouter } from '../bridge/InvokeRouter';
 import { NapiBridge } from '../bridge/NapiBridge';
 import { PadUdp } from '../bridge/PadUdp';
+import { DebugServer } from '../bridge/DebugServer';
+import { dlog } from '../bridge/DebugLog';
 import { resolveLanIp } from '../bridge/NetInfo';
 import { TAURI_SHIM_JS } from '../bridge/TauriShim';
 import { DLNA_OVERLAY_JS } from '../bridge/DlnaOverlay';
@@ -63,6 +65,8 @@ struct Index {
   private bridge: OhosBridge = new OhosBridge();
   private pad: PadUdp = new PadUdp();
   private router: InvokeRouter = new InvokeRouter(this.pad);
+  /** 本机调试口：截图 / 日志 / eval，见 DebugServer.ets 顶部（只绑 127.0.0.1） */
+  private debug: DebugServer = new DebugServer();
   private pumpTimer: number = -1;
   /** onAreaChange 是逐帧触发的，节流后再通知页面重算 */
   private resizeTimer: number = -1;
@@ -88,6 +92,31 @@ struct Index {
     this.pad.emit = (name: string, payloadJson: string) => {
       this.runJs('window.__tauriHostEmit(' + JSON.stringify(name) + ',' + JSON.stringify(payloadJson) + ')');
     };
+
+    /*
+     * 本机调试口（127.0.0.1:5993）。
+     * 排查手柄/投屏问题时能直接 `curl /debug/shot`、`/debug/log`、`/debug/eval?js=...`，
+     * 不依赖 hilog 读权限，也不需要额外的投屏截屏工具。
+     */
+    this.debug.padStatsJson = () => JSON.stringify(this.pad.stats());
+    this.debug.evalJs = (js: string, cb: (okValue: boolean, value: string) => void) => {
+      try {
+        this.controller.runJavaScript(js, (err: BusinessError, res: string) => {
+          if (err) {
+            cb(false, err.message);
+            return;
+          }
+          cb(true, res === undefined ? '' : String(res));
+        });
+      } catch (e) {
+        cb(false, (e as BusinessError).message);
+      }
+    };
+    this.debug.start().then((port: number) => {
+      dlog('boot', port > 0 ? `debug http://127.0.0.1:${port}/debug/ping` : 'debug server off');
+    }).catch((e: BusinessError) => {
+      dlog('boot', `debug server failed: ${e.message}`);
+    });
 
     // 落盘根：鸿蒙沙箱路径推断不出来，必须由 Ability 上下文提供
     const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
@@ -134,6 +163,7 @@ struct Index {
       this.resizeTimer = -1;
     }
     this.pad.stop();
+    this.debug.stop();
   }
 
   /** Web 组件区域变化 → 节流通知页面派发 resize，WebScale 会在回调里重算铺满比例 */
@@ -150,6 +180,7 @@ struct Index {
   build() {
     Stack() {
       Web({ src: `${WEB_ORIGIN}/index.html?${START_QUERY}`, controller: this.controller })
+        .id('tvweb')
         .javaScriptAccess(true)
         .domStorageAccess(true)
         .fileAccess(false)
@@ -189,15 +220,23 @@ struct Index {
         ])
         .onInterceptRequest((event) => this.intercept(event))
         .onConsole((event) => {
-          hilog.info(DOMAIN, TAG, '[web] %{public}s', event.message.getMessage());
+          const msg = event.message.getMessage();
+          hilog.info(DOMAIN, TAG, '[web] %{public}s', msg);
+          // 同步留一份到调试环：hilog 在沙盒里读不到，出问题只能靠这里回捞
+          dlog('web', msg);
           return false;
         })
         .onPageEnd(() => {
-          hilog.info(DOMAIN, TAG, 'page end: %{public}s', this.controller.getUrl());
+          const url = this.controller.getUrl();
+          hilog.info(DOMAIN, TAG, 'page end: %{public}s', url);
+          this.debug.setUrl(url);
+          dlog('boot', `page end: ${url}`);
         })
         .onErrorReceive((event) => {
-          hilog.error(DOMAIN, TAG, 'resource error: %{public}s %{public}s',
-            event.request.getRequestUrl(), event.error.getErrorInfo());
+          const url = event.request.getRequestUrl();
+          const info = event.error.getErrorInfo();
+          hilog.error(DOMAIN, TAG, 'resource error: %{public}s %{public}s', url, info);
+          dlog('err', `resource: ${url} ${info}`);
         })
         /*
          * 窗口被拉大/拉小时，ArkWeb 的视口更新是异步的，某些版本不会派发 DOM resize。
@@ -242,12 +281,20 @@ struct Index {
 
   /** invoke 分发：ArkTS 处理完用 runJavaScript 把结果回调给页面（不依赖 Promise 序列化） */
   private handleCall(reqId: string, cmd: string, argsJson: string): void {
+    // 只有手柄相关命令进调试环：心跳类调用太多，写进去会把日志刷爆
+    if (cmd.indexOf('pad_') === 0) {
+      dlog('invoke', `${cmd} ${argsJson}`);
+    }
     this.router.invoke(cmd, argsJson)
       .then((r) => {
         const payload = r.ok ? r.value : r.error;
+        if (!r.ok) {
+          dlog('err', `${cmd}: ${r.error}`);
+        }
         this.runJs(`window.__tauriBridgeResolve(${JSON.stringify(reqId)}, ${r.ok}, ${JSON.stringify(payload)})`);
       })
       .catch((e: BusinessError) => {
+        dlog('err', `${cmd} throw: ${e.message}`);
         this.runJs(`window.__tauriBridgeResolve(${JSON.stringify(reqId)}, false, ${JSON.stringify(e.message)})`);
       });
   }
@@ -258,6 +305,7 @@ struct Index {
     } catch (e) {
       const err = e as BusinessError;
       hilog.error(DOMAIN, TAG, 'runJavaScript failed: %{public}s', err.message);
+      dlog('err', `runJavaScript: ${err.message}`);
     }
   }
 

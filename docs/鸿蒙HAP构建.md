@@ -278,4 +278,35 @@ ArkTS 侧（`harmony/entry/src/main/ets/`）：
 | `bridge/NapiBridge.ets` | `.so` 的类型声明与错误包装 |
 | `bridge/ProxyHttp.ets` | `proxy_http`（`@ohos.net.http` + SSRF 拦截） |
 | `bridge/PadUdp.ets` | 手柄 UDP 5991（`seq,mask,t,seat` → `pad://input`；ping 回 `ack,-1,2` 宣告双座） |
+| `bridge/DebugLog.ets` | 600 行环形日志（web console / 桥调用 / UDP 收包），给调试口和 MCP 用 |
+| `bridge/DebugServer.ets` | 本机调试口 `127.0.0.1:5993`：截图 / 日志 / eval / MCP |
 | `pages/Index.ets` | ArkWeb 容器、rawfile 拦截、事件泵、退出 |
+
+## 10. 自检口（截图 / 日志 / MCP）
+
+沙盒里的 shell 读不到 `hilog`（`hilog -x` 回 permission denied），也调不到 `snapshot_display`。
+应用自己在**回环地址**起一个调试口，本机 `curl` 即可取现场：
+
+```bash
+curl -s http://127.0.0.1:5993/debug/ping
+curl -s 'http://127.0.0.1:5993/debug/log?limit=200'          # 或用 since=<毫秒> 增量拉
+curl -s http://127.0.0.1:5993/debug/stat                      # 手柄 recv/applied/seqGap/mask
+curl -s -o /tmp/tv.png http://127.0.0.1:5993/debug/shot
+curl -s 'http://127.0.0.1:5993/debug/eval?js=encodeURIComponent(location.href)'
+```
+
+`/mcp` 是同一份能力的 MCP（JSON-RPC，POST），工具：
+
+| 工具 | 作用 |
+| --- | --- |
+| `screenshot` | 当前画面 PNG（base64 image content） |
+| `logs` | 环形日志（`limit` / `since`） |
+| `eval_js` | 在 webview 里执行 JS，返回结果 |
+| `pad_stats` | 手柄 UDP 读数 |
+
+```bash
+curl -s http://127.0.0.1:5993/mcp -H 'content-type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"pad_stats","arguments":{}}}'
+```
+
+⛔ 只绑 `127.0.0.1`：`eval_js` 等于任意代码执行，绝不能被同 Wi-Fi 的其他设备访问到。
