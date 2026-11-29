@@ -277,5 +277,5 @@ ArkTS 侧（`harmony/entry/src/main/ets/`）：
 | `bridge/InvokeRouter.ets` | 22 个命令的路由与 `__unsupported__` 兜底 |
 | `bridge/NapiBridge.ets` | `.so` 的类型声明与错误包装 |
 | `bridge/ProxyHttp.ets` | `proxy_http`（`@ohos.net.http` + SSRF 拦截） |
-| `bridge/PadUdp.ets` | 手柄 UDP 5991（收包 → `pad://input`） |
+| `bridge/PadUdp.ets` | 手柄 UDP 5991（`seq,mask,t,seat` → `pad://input`；ping 回 `ack,-1,2` 宣告双座） |
 | `pages/Index.ets` | ArkWeb 容器、rawfile 拦截、事件泵、退出 |

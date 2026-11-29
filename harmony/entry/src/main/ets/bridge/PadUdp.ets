@@ -8,9 +8,11 @@ const TAG = 'ToupingPad';
  * 手机手柄 · UDP 快通道 —— `src-tauri/src/pad.rs` 的 ArkTS 实现。
  *
  * 协议与小程序 `utils/cast/channel.js` 逐字一致（改了手机端就收不到）：
- *   手机 → 大屏  `seq,mask,t`   ASCII
- *   大屏 → 手机  `ack,seq`      原样回传序号
- *   探活         `ping` → `ack,-1`
+ *   手机 → 大屏  `seq,mask,t`        1P（旧手机只发两段）
+ *               `seq,mask,t,seat`     seat = 0/1（新手机才发第 4 段）
+ *   大屏 → 手机  `ack,seq[,seat]`     原样回传序号 + 实际座位
+ *   探活         `ping` → `ack,-1,2`  第 3 段是**支持的座位数**，
+ *                                    手机据此决定能不能选 2P（缺省 = 老电视，只给 1 座）
  * mask 位：bit0=A bit1=B bit2=Select bit3=Start bit4=Up bit5=Down bit6=Left bit7=Right
  *
  * ## 为什么这一层放在 ArkTS 而不是 Rust
@@ -65,7 +67,7 @@ function bitsOf(mask: number): number[] {
   ];
 }
 
-/** 解析 `seq,mask[,t]`；任何一段不合法整包判死（宁可丢一包，也不要把错位数据当按键） */
+/** 解析 `seq,mask[,t[,seat]]`；任何一段不合法整包判死（宁可丢一包，也不要把错位数据当按键） */
 function parsePacket(text: string): number[] | null {
   const parts = text.trim().split(',');
   if (parts.length < 2) {
@@ -79,7 +81,17 @@ function parsePacket(text: string): number[] | null {
   if (!Number.isInteger(seq) || !Number.isInteger(mask)) {
     return null;
   }
-  return [seq, mask];
+  // 第 3 段是手机毫秒戳，只进日志；第 4 段才是座位，缺省 0（旧手机只发 2~3 段）
+  let seat = 0;
+  if (parts.length >= 4) {
+    const v = Number(parts[3].trim());
+    // 非法座位整包丢弃，绝不把 2P 串到 1P
+    if (!Number.isInteger(v) || (v !== 0 && v !== 1)) {
+      return null;
+    }
+    seat = v;
+  }
+  return [seq, mask, seat];
 }
 
 function asciiOf(buf: ArrayBuffer): string | null {
@@ -103,7 +115,8 @@ export class PadUdp {
   private udp: socket.UDPSocket | null = null;
   private port: number = 0;
   private running: boolean = false;
-  private mask: number = 0;
+  /** 按座位各存一份最近位图：位图没变就不推事件（两座互不干扰） */
+  private masks: number[] = [0, 0];
   private recv: number = 0;
   private applied: number = 0;
   private seqGap: number = 0;
@@ -133,7 +146,7 @@ export class PadUdp {
       dropped: this.dropped,
       // ⛔ 没收到过包一律 0（不是 -1）：JS 侧判活先要求 recv > 0
       lastRecvAgoMs: this.lastRecvAt > 0 ? Date.now() - this.lastRecvAt : 0,
-      mask: this.mask,
+      mask: this.masks[0],
       target: this.target,
       error: this.error
     };
@@ -193,8 +206,9 @@ export class PadUdp {
       family: info.remoteInfo.family === 'IPv6' ? 2 : 1
     };
     // 探活：只回执，不碰按键（手机用它判「这台电视在不在听」）
+    // 第 3 段 = 支持的座位数，新手机据此决定能不能选 2P（缺这段就是老电视）
     if (text.trim().toLowerCase() === 'ping') {
-      this.reply(udp, 'ack,-1', peer);
+      this.reply(udp, 'ack,-1,2', peer);
       return;
     }
     const parsed = parsePacket(text);
@@ -204,8 +218,10 @@ export class PadUdp {
     }
     const seq = parsed[0];
     const mask = parsed[1];
-    // 先回执再记状态：手机侧 800ms 超时回收，回执越早越好
-    this.reply(udp, `ack,${seq}`, peer);
+    const seat = parsed[2];
+    // 先回执再记状态：手机侧 800ms 超时回收，回执越早越好。
+    // 带回实际座位，手机据此显示「已坐上 1P/2P」。
+    this.reply(udp, `ack,${seq},${seat}`, peer);
 
     this.recv += 1;
     this.lastRecvAt = Date.now();
@@ -217,14 +233,14 @@ export class PadUdp {
       }
     }
     this.lastSeq = seq;
-    const changed = this.mask !== mask;
-    this.mask = mask;
+    const changed = this.masks[seat] !== mask;
+    this.masks[seat] = mask;
     if (!changed) {
       // 松手后手机仍按 20Hz 发中立包（mask=0），逐包推会把 webview 事件队列喂成噪音
       return;
     }
     this.applied += 1;
-    this.emit('pad://input', JSON.stringify({ mask: mask, bits: bitsOf(mask), seq: seq }));
+    this.emit('pad://input', JSON.stringify({ mask: mask, bits: bitsOf(mask), seq: seq, seat: seat }));
   }
 
   private reply(udp: socket.UDPSocket, data: string, peer: socket.NetAddress): void {
@@ -261,6 +277,7 @@ export class PadUdp {
     }
     this.running = false;
     this.port = 0;
+    this.masks = [0, 0];
     return was;
   }
 
@@ -271,7 +288,7 @@ export class PadUdp {
     this.seqGap = 0;
     this.dropped = 0;
     this.lastSeq = -1;
-    this.mask = 0;
+    this.masks = [0, 0];
     this.lastRecvAt = 0;
     return true;
   }
