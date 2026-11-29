@@ -282,6 +282,7 @@ ArkTS 侧（`harmony/entry/src/main/ets/`）：
 | `bridge/DebugServer.ets` | 本机调试口 `127.0.0.1:5993`：截图 / 日志 / eval / 点击 / 按键 / 跳转 / MCP |
 | `bridge/DebugConfig.ets` | 调试面开关持久化（Preferences，**默认关**） |
 | `pages/Index.ets` | ArkWeb 容器、rawfile 拦截、事件泵、退出 |
+| `libs/windowstate/` | 窗口尺寸/位置记忆（独立 HAR 模块，`EntryAbility` 里 attach/detach） |
 
 ## 10. 自检口（截图 / 日志 / MCP）
 

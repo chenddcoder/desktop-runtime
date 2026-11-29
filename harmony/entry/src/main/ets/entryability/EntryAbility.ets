@@ -2,19 +2,13 @@ import { AbilityConstant, ConfigurationConstant, UIAbility, Want } from '@kit.Ab
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { window } from '@kit.ArkUI';
 import { BusinessError, deviceInfo } from '@kit.BasicServicesKit';
-import { preferences } from '@kit.ArkData';
+import { WindowStateOptions, WindowStateStore } from 'windowstate';
 
 const DOMAIN = 0x0000;
 const TAG = 'ToupingEntry';
 
-/** 窗口宽高的持久化位置（HAP 沙箱内 Preferences） */
+/** 窗口状态的 Preferences 名（与旧版手写实现同名，升级后能直接接上已有记录） */
 const PREF_STORE = 'window_state';
-const PREF_WIDTH = 'width';
-const PREF_HEIGHT = 'height';
-const PREF_LEFT = 'left';
-const PREF_TOP = 'top';
-/** 老版本没存过位置时的哨兵值：0 是合法坐标，不能用 0 表示「未知」 */
-const POS_UNKNOWN = -100000;
 /** 拖拽窗口时 windowSizeChange 会高频触发，攒一下再落盘 */
 const SAVE_DEBOUNCE_MS = 400;
 /** 手动纠正窗口比例的防抖：拖拽过程中先不动，松手后再对齐，避免和手指抢 */
@@ -23,39 +17,17 @@ const ASPECT_DEBOUNCE_MS = 260;
 const ASPECT_W = 16;
 const ASPECT_H = 9;
 const ASPECT = ASPECT_W / ASPECT_H;
-const PREF_OPTIONS: preferences.Options = { name: PREF_STORE };
-/** 判定「已经恢复到目标尺寸」的容差（px） */
-const RESTORE_TOLERANCE = 4;
-/** 等不到窗口 SHOWN 事件时的兜底等待，超时就不再拦截写盘 */
-const RESTORE_UNLOCK_MS = 3000;
-/** resize 之后等系统真正应用尺寸，再回读落盘（自愈：存实际值而不是不可达的目标值） */
-const SETTLE_MS = 320;
 
 export default class EntryAbility extends UIAbility {
   private mainWin: window.Window | null = null;
-  private saveTimer: number = -1;
+  /** 尺寸/位置记忆（`libs/windowstate`）：`attach()` 里先恢复再监听 */
+  private windowState: WindowStateStore | null = null;
   private aspectTimer: number = -1;
   /** 上一次回调的尺寸，用来判断用户主要拖的是宽还是高 */
   private prevWidth: number = 0;
   private prevHeight: number = 0;
   /** 连续纠正次数：resize 的尺寸语义若与预期不同，防止和系统来回拉扯 */
   private alignTries: number = 0;
-  /**
-   * 启动恢复窗口期：此时 windowSizeChange 只说明「默认窗口刚创建」，
-   * 绝不是用户想要的尺寸。若这时落盘会把上次记住的宽高冲掉，
-   * 表现就是「关掉再开还是默认大小，怎么拖都记不住」。
-   */
-  private restoring: boolean = false;
-  private pendingRestoreW: number = 0;
-  private pendingRestoreH: number = 0;
-  private pendingRestoreL: number = POS_UNKNOWN;
-  private pendingRestoreT: number = POS_UNKNOWN;
-  /** 窗口是否已经上屏（SHOWN 之后 resize 才会真正生效） */
-  private stageShown: boolean = false;
-  /** 恢复重试次数：未上屏时 resize 常常「成功但没生效」，给它一到两次机会 */
-  private restoreAttempt: number = 0;
-  /** SHOWN 与 resize 回调可能同时进来，简单去重避免把重试次数烧光 */
-  private lastEnsureTs: number = 0;
 
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
     try {
@@ -73,46 +45,29 @@ export default class EntryAbility extends UIAbility {
       win.on('windowSizeChange', (size: window.Size) => {
         this.onWindowSizeChange(size);
       });
-      // 只拖动窗口（不改尺寸）不会触发 windowSizeChange，位置必须靠这个事件才存得到
-      try {
-        win.on('windowRectChange', (options: window.RectChangeOptions) => {
-          this.onWindowRectChange(options);
-        });
-      } catch (e) {
-        const err = e as BusinessError;
-        hilog.warn(DOMAIN, TAG, 'on windowRectChange failed: %{public}s', err.message);
-      }
     } catch (e) {
       const err = e as BusinessError;
       hilog.warn(DOMAIN, TAG, 'getMainWindowSync failed: %{public}s', err.message);
     }
     this.logWindowState('stage create');
 
-    // 第一步只做恢复：别在这之前锁比例/改布局，否则 resize 会被系统按比例拒掉
-    this.restoreWindowSize();
-
-    // 窗口真正显示后再校验一次：窗口未上屏时的 resize 可能被系统直接丢掉
-    try {
-      windowStage.on('windowStageEvent', (event: window.WindowStageEventType) => {
-        if (event === window.WindowStageEventType.SHOWN) {
-          this.stageShown = true;
-          // 刚 SHOWN 那一帧窗口还没完全就绪，resize 容易被丢掉，等一拍再来
-          setTimeout(() => {
-            this.ensureRestored();
-          }, 80);
-        }
-      });
-    } catch (e) {
-      const err = e as BusinessError;
-      hilog.warn(DOMAIN, TAG, 'on windowStageEvent failed: %{public}s', err.message);
-    }
-    // 兜底：SHOWN 事件没来也不能永远拦着写盘
-    setTimeout(() => {
-      if (this.restoring) {
-        hilog.warn(DOMAIN, TAG, 'restore unlock by timeout');
-        this.restoring = false;
-      }
-    }, RESTORE_UNLOCK_MS);
+    /*
+     * 窗口尺寸/位置交给 `libs/windowstate`：`attach()` 内部会立刻读记录并恢复，
+     * 同时监听 windowSizeChange / windowRectChange / windowStageEvent。
+     * ⛔ 必须在 loadContent 之前：恢复的 resize 要先于首帧落地。
+     * ⛔ 恢复期间它自己会拦住写盘；这之前也别锁比例，锁了 resize 会被系统按比例拒掉。
+     */
+    const opt = new WindowStateOptions();
+    opt.storeName = PREF_STORE;
+    opt.saveDebounceMs = SAVE_DEBOUNCE_MS;
+    opt.logDomain = DOMAIN;
+    opt.logTag = TAG;
+    // 恢复收尾（成功 / 放弃 / 首启无记录）才锁 16:9
+    opt.onRestored = () => {
+      this.lockAspectRatio();
+    };
+    this.windowState = new WindowStateStore(this.context, opt);
+    this.windowState.attach(windowStage);
 
     windowStage.loadContent('pages/Index', (err) => {
       if (err.code) {
@@ -138,15 +93,15 @@ export default class EntryAbility extends UIAbility {
       }
       hilog.info(DOMAIN, TAG, 'content loaded');
       this.logWindowState('content loaded');
-      // 首启没有保存过尺寸时没人触发收尾，这里补一次
-      if (!this.restoring) {
-        this.lockAspectRatio();
-      }
     });
   }
 
   onWindowStageDestroy(): void {
-    this.flushWindowSize();
+    // detach 内部会先保存再摘监听（位置/尺寸都归它管）
+    if (this.windowState !== null) {
+      this.windowState.detach();
+      this.windowState = null;
+    }
     if (this.aspectTimer >= 0) {
       clearTimeout(this.aspectTimer);
       this.aspectTimer = -1;
@@ -154,7 +109,6 @@ export default class EntryAbility extends UIAbility {
     if (this.mainWin) {
       try {
         this.mainWin.off('windowSizeChange');
-        this.mainWin.off('windowRectChange');
       } catch (e) {
         const err = e as BusinessError;
         hilog.warn(DOMAIN, TAG, 'off windowSizeChange failed: %{public}s', err.message);
@@ -168,6 +122,11 @@ export default class EntryAbility extends UIAbility {
     hilog.info(DOMAIN, TAG, 'onDestroy');
   }
 
+  /** 是否正处在启动恢复期（恢复期间不对齐比例，避免把要恢复的尺寸改掉） */
+  private isRestoring(): boolean {
+    return this.windowState !== null && this.windowState.isRestoring();
+  }
+
   /**
    * 锁定窗口 16:9（只约束内容区，不含标题栏）。
    *
@@ -176,7 +135,7 @@ export default class EntryAbility extends UIAbility {
    */
   private lockAspectRatio(): void {
     const win = this.mainWin;
-    if (!win || !this.isFloatingWindow()) {
+    if (!win || !this.isFloatingWindow() || this.isRestoring()) {
       return;
     }
     win.setAspectRatio(ASPECT).then(() => {
@@ -186,7 +145,7 @@ export default class EntryAbility extends UIAbility {
     });
   }
 
-  /** 窗口尺寸变化 → 防抖落盘，并顺手把窗口内容区对齐到 16:9 */
+  /** 窗口尺寸变化 → 内容区对齐 16:9（落盘由 windowstate 负责） */
   private onWindowSizeChange(size: window.Size): void {
     const w = size.width;
     const h = size.height;
@@ -197,17 +156,10 @@ export default class EntryAbility extends UIAbility {
     if (!this.isFloatingWindow()) {
       return;
     }
-    if (this.restoring) {
-      // 恢复过程中的尺寸变化是系统在试错，别记录也别对齐
+    if (this.isRestoring()) {
+      // 恢复过程中的尺寸变化是系统在试错，别对齐
       return;
     }
-    if (this.saveTimer >= 0) {
-      clearTimeout(this.saveTimer);
-    }
-    this.saveTimer = setTimeout(() => {
-      this.saveTimer = -1;
-      this.flushWindowSize();
-    }, SAVE_DEBOUNCE_MS);
 
     // 始终保留手动兜底：系统锁定生效时尺寸本来就是 16:9，alignToAspect 会命中容差直接返回；
     // 而某些窗口模式下 setAspectRatio 是「resolve 成功但并未真正约束」，这里得接住
@@ -216,20 +168,6 @@ export default class EntryAbility extends UIAbility {
     this.prevWidth = w;
     this.prevHeight = h;
     this.scheduleAspectCorrect(changedW >= changedH);
-  }
-
-  /** 窗口 rect（位置或尺寸）变化 → 防抖落盘 */
-  private onWindowRectChange(options: window.RectChangeOptions): void {
-    if (this.restoring || !this.isFloatingWindow()) {
-      return;
-    }
-    if (this.saveTimer >= 0) {
-      clearTimeout(this.saveTimer);
-    }
-    this.saveTimer = setTimeout(() => {
-      this.saveTimer = -1;
-      this.flushWindowSize();
-    }, SAVE_DEBOUNCE_MS);
   }
 
   /** 当前是否浮动窗口（UNDEFINED 多出现在窗口刚创建时，一并当作可用） */
@@ -285,7 +223,7 @@ export default class EntryAbility extends UIAbility {
     this.aspectTimer = setTimeout(() => {
       this.aspectTimer = -1;
       const win = this.mainWin;
-      if (!win || this.restoring) {
+      if (!win || this.isRestoring()) {
         return;
       }
       this.alignToAspect(win, widthDriven);
@@ -300,7 +238,7 @@ export default class EntryAbility extends UIAbility {
    * 否则整窗 16:9 会让内容区变成 16:(9 - 标题栏)，页面又会留边。
    */
   private alignToAspect(win: window.Window, widthDriven: boolean): void {
-    if (!this.isFloatingWindow() || this.restoring) {
+    if (!this.isFloatingWindow() || this.isRestoring()) {
       return;
     }
     let rectW = 0;
@@ -351,194 +289,5 @@ export default class EntryAbility extends UIAbility {
     win.resize(winW, winH).catch((e: BusinessError) => {
       hilog.warn(DOMAIN, TAG, 'aspect align resize failed: %{public}s', e.message);
     });
-  }
-
-  /**
-   * 移动窗口到绝对坐标。
-   *
-   * windowRect.left/top 是「整个显示区域」的坐标，多屏时可能跨屏；
-   * moveWindowToGlobal 用的正是这套坐标系，优先用它。个别设备不支持（801）时
-   * 退回 moveWindowTo（相对当前屏幕原点），单屏下两者等价。
-   */
-  private moveWindow(win: window.Window, x: number, y: number, tag: string): void {
-    win.moveWindowToGlobal(x, y).catch((e: BusinessError) => {
-      hilog.warn(DOMAIN, TAG, '%{public}s moveWindowToGlobal failed(%{public}s), fallback',
-        tag, e.message);
-      win.moveWindowTo(x, y).catch((e2: BusinessError) => {
-        hilog.warn(DOMAIN, TAG, '%{public}s moveWindowTo failed: %{public}s', tag, e2.message);
-      });
-    });
-  }
-
-  /**
-   * 同步写盘：存的是整窗 windowRect（px，与 resize 单位一致）。
-   *
-   * 记录的是「系统实际给到的尺寸」，而不是我们请求的目标值 ——
-   * 如果目标超出屏幕可用区域被系统 clamp，下次就用实际值，不会每次都白试一遍。
-   */
-  private flushWindowSize(): void {
-    if (this.saveTimer >= 0) {
-      clearTimeout(this.saveTimer);
-      this.saveTimer = -1;
-    }
-    const win = this.mainWin;
-    if (!win) {
-      return;
-    }
-    let w = 0;
-    let h = 0;
-    let left = 0;
-    let top = 0;
-    try {
-      const rect = win.getWindowProperties().windowRect;
-      w = rect.width;
-      h = rect.height;
-      left = rect.left;
-      top = rect.top;
-    } catch (e) {
-      const err = e as BusinessError;
-      hilog.warn(DOMAIN, TAG, 'save skipped, getWindowProperties failed: %{public}s', err.message);
-      return;
-    }
-    if (w <= 0 || h <= 0) {
-      return;
-    }
-    try {
-      const store = preferences.getPreferencesSync(this.context, PREF_OPTIONS);
-      store.putSync(PREF_WIDTH, w);
-      store.putSync(PREF_HEIGHT, h);
-      store.putSync(PREF_LEFT, left);
-      store.putSync(PREF_TOP, top);
-      store.flushSync();
-      hilog.info(DOMAIN, TAG, 'window state saved: %{public}d,%{public}d %{public}dx%{public}d', left, top, w, h);
-    } catch (e) {
-      const err = e as BusinessError;
-      hilog.warn(DOMAIN, TAG, 'save window size failed: %{public}s', err.message);
-    }
-  }
-
-  /** 恢复上次退出时的窗口宽高，并在窗口 SHOWN 后补一次校验 */
-  private restoreWindowSize(): void {
-    const win = this.mainWin;
-    if (!win || !this.isFloatingWindow()) {
-      return;
-    }
-    let savedW = 0;
-    let savedH = 0;
-    let savedL = POS_UNKNOWN;
-    let savedT = POS_UNKNOWN;
-    try {
-      const store = preferences.getPreferencesSync(this.context, PREF_OPTIONS);
-      savedW = store.getSync(PREF_WIDTH, 0) as number;
-      savedH = store.getSync(PREF_HEIGHT, 0) as number;
-      savedL = store.getSync(PREF_LEFT, POS_UNKNOWN) as number;
-      savedT = store.getSync(PREF_TOP, POS_UNKNOWN) as number;
-    } catch (e) {
-      const err = e as BusinessError;
-      hilog.warn(DOMAIN, TAG, 'read saved window size failed: %{public}s', err.message);
-      return;
-    }
-    if (savedW <= 0 || savedH <= 0) {
-      hilog.info(DOMAIN, TAG, 'no saved window size, first launch');
-      return;
-    }
-    this.restoring = true;
-    this.restoreAttempt = 0;
-    this.pendingRestoreW = savedW;
-    this.pendingRestoreH = savedH;
-    this.pendingRestoreL = savedL;
-    this.pendingRestoreT = savedT;
-    this.prevWidth = savedW;
-    this.prevHeight = savedH;
-    hilog.info(DOMAIN, TAG, 'window state restoring: pos %{public}d,%{public}d size %{public}dx%{public}d',
-      savedL, savedT, savedW, savedH);
-    if (savedL > POS_UNKNOWN && savedT > POS_UNKNOWN) {
-      this.moveWindow(win, savedL, savedT, 'restore');
-    }
-    win.resize(savedW, savedH).then(() => {
-      hilog.info(DOMAIN, TAG, 'resize to saved size requested');
-      // 窗口未上屏时 resize 可能「返回成功但实际没生效」，交给 SHOWN 后统一校验
-      if (this.stageShown) {
-        this.ensureRestored();
-      }
-    }).catch((e: BusinessError) => {
-      // 窗口还没上屏时常见，交给 SHOWN 事件后的 ensureRestored 重试
-      hilog.warn(DOMAIN, TAG, 'resize(%{public}d, %{public}d) failed, will retry on shown: %{public}s',
-        savedW, savedH, e.message);
-    });
-  }
-
-  /** 窗口显示后校验：尺寸没到位就再 resize 一次，最多试两轮 */
-  private ensureRestored(): void {
-    const win = this.mainWin;
-    const w = this.pendingRestoreW;
-    const h = this.pendingRestoreH;
-    if (!win || w <= 0 || h <= 0) {
-      return;
-    }
-    const now = Date.now();
-    if (now - this.lastEnsureTs < 150) {
-      return;
-    }
-    this.lastEnsureTs = now;
-    try {
-      const rect = win.getWindowProperties().windowRect;
-      if (Math.abs(rect.width - w) <= RESTORE_TOLERANCE && Math.abs(rect.height - h) <= RESTORE_TOLERANCE) {
-        this.markRestored(win);
-        return;
-      }
-      hilog.info(DOMAIN, TAG, 'restore retry(%{public}d) on shown: current %{public}dx%{public}d -> %{public}dx%{public}d',
-        this.restoreAttempt, rect.width, rect.height, w, h);
-    } catch (e) {
-      const err = e as BusinessError;
-      hilog.warn(DOMAIN, TAG, 'ensureRestored getWindowProperties failed: %{public}s', err.message);
-    }
-    if (this.restoreAttempt >= 2) {
-      // 两轮都没到目标：说明这个尺寸在当前窗口/屏幕模式下不可达（被系统限制），
-      // 收尾时会把实际尺寸写回，下次启动直接用它，不再每次白试
-      hilog.warn(DOMAIN, TAG, 'restore gave up after retries, keep actual size');
-      this.markRestored(win);
-      return;
-    }
-    this.restoreAttempt++;
-    if (this.pendingRestoreL > POS_UNKNOWN && this.pendingRestoreT > POS_UNKNOWN) {
-      this.moveWindow(win, this.pendingRestoreL, this.pendingRestoreT, 'restore-retry');
-    }
-    win.resize(w, h).then(() => {
-      // 回读校验：resize resolve 不代表尺寸已经落地
-      setTimeout(() => {
-        this.ensureRestored();
-      }, 200);
-    }).catch((e: BusinessError) => {
-      hilog.warn(DOMAIN, TAG, 'restore retry failed: %{public}s', e.message);
-      this.restoring = false;
-      this.pendingRestoreW = 0;
-      this.pendingRestoreH = 0;
-      this.pendingRestoreL = POS_UNKNOWN;
-      this.pendingRestoreT = POS_UNKNOWN;
-      this.lockAspectRatio();
-    });
-  }
-
-  /**
-   * 恢复收尾：解除写盘拦截 → 锁 16:9 → 回读实际尺寸落盘。
-   *
-   * 回读落盘是「自愈」：如果保存的尺寸在当前屏幕/窗口模式下不可达，
-   * 系统会 clamp 一个它能给的值，我们把实际值记下来，下次启动就一次到位。
-   */
-  private markRestored(win: window.Window): void {
-    this.restoring = false;
-    this.pendingRestoreW = 0;
-    this.pendingRestoreH = 0;
-    this.pendingRestoreL = POS_UNKNOWN;
-    this.pendingRestoreT = POS_UNKNOWN;
-    this.logWindowState('restored');
-    this.lockAspectRatio();
-    setTimeout(() => {
-      if (this.mainWin) {
-        this.flushWindowSize();
-        this.logWindowState('settled');
-      }
-    }, SETTLE_MS);
   }
 }

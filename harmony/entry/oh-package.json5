@@ -6,6 +6,7 @@
   "author": "chendd",
   "license": "Apache-2.0",
   "dependencies": {
-    "libquickapp_bridge.so": "file:./src/main/cpp/types/libquickapp_bridge"
+    "libquickapp_bridge.so": "file:./src/main/cpp/types/libquickapp_bridge",
+    "windowstate": "file:../libs/windowstate"
   }
 }

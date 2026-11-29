@@ -1,0 +1,9 @@
+{
+  "name": "windowstate",
+  "version": "1.0.0",
+  "description": "HarmonyOS 窗口尺寸与位置记忆库（不约束窗口比例）",
+  "main": "Index.ets",
+  "author": "",
+  "license": "Apache-2.0",
+  "dependencies": {}
+}
