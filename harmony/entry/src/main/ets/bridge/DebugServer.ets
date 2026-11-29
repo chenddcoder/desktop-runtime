@@ -19,14 +19,21 @@ const TAG = 'ToupingDebug';
  * 所以在进程内留一个环 + 一个 HTTP 口，本机 `curl` 就能拿到，不依赖任何外部工具。
  *
  * ## 路由（都支持 CORS，只给本机用）
- *   GET  /debug/ping                       → {"ok":true,"t":...}
+ *   GET  /debug/ping                       → {"ok":true,"t":...}（关着也能用）
+ *   GET  /debug/mcp[?on=1|0]               → 查/改调试面开关（关着也能用，且**会落盘**）
  *   GET  /debug/log?limit=200&since=<ms>    → 最近日志（since=0 表示全量）
  *   GET  /debug/shot                       → image/png（当前窗口截图）
  *   GET  /debug/stat                       → 手柄读数 + 页面地址 + 运行时长
  *   GET  /debug/eval?js=<urlencoded>        → 在 webview 里求值，回 {"ok","value"}
+ *   GET  /debug/click?text=..|x=..&y=..     → 点页面元素 / 坐标
+ *   GET  /debug/key?k=ArrowDown&n=1         → 发遥控器按键
+ *   GET  /debug/goto?url=<urlencoded>       → 页面跳转（deeplink）
  *   POST /mcp                              → MCP JSON-RPC（initialize / tools/list / tools/call）
- *       tools: screenshot / logs / eval_js / pad_stats
+ *       tools: screenshot / logs / eval_js / pad_stats / click / key / deeplink
  *
+ * ## 开关（默认关）
+ * 开关存在 Preferences（`DebugConfig.ets`），默认 **关**。关着时除 ping / mcp 两个路由
+ * 之外一律 403 —— 端口本身必须在听，否则没有任何入口能把开关打开。
  * ⛔ 绑定 127.0.0.1：这是调试面，绝不能开到局域网（同一 Wi-Fi 谁都能 eval JS）。
  * ⛔ 不要在请求线程里直接抛异常：连接已经建立，抛出去就是客户端干等，统一回 500。
  */
@@ -46,6 +53,21 @@ class ConnState {
   buf: Uint8Array = new Uint8Array(0);
   answered: boolean = false;
 }
+
+/** eval 的结果（Promise 里用，ArkTS 不接受匿名对象类型） */
+interface EvalResult {
+  ok: boolean;
+  value: string;
+}
+
+/**
+ * 单次 eval 的上限。
+ *
+ * ⛔ `runJavaScript` 的回调**可能永远不来**（页面正在跳转 / 事件里又同步调桥）；
+ *    不设上限的话那条连接会一直挂着，攒几条就把服务端连接槽占满 —— 表现是
+ *    `/debug/ping` 也开始超时，整个调试口假死（2026-11-29 实测踩到）。
+ */
+const EVAL_TIMEOUT_MS = 2500;
 
 function reason(status: number): string {
   switch (status) {
@@ -114,6 +136,15 @@ function intOf(s: string, def: number): number {
   return Number.isFinite(n) && n > 0 ? Math.floor(n) : def;
 }
 
+/** MCP 的 arguments 是 `Object`，转数字要显式过 String（ArkTS 不做隐式转换） */
+function numArg(v: Object | undefined, def: number): number {
+  if (v === undefined || v === null) {
+    return def;
+  }
+  const n = Number(String(v));
+  return Number.isFinite(n) ? n : def;
+}
+
 export class DebugServer {
   /** 截图目标组件的 id（Index 里 Web 组件上的 `.id()`） */
   snapshotId: string = 'tvweb';
@@ -127,6 +158,16 @@ export class DebugServer {
     (js: string, cb: (okValue: boolean, value: string) => void) => {
       cb(false, 'eval bridge not installed');
     };
+  /**
+   * 调试面总开关（持久化在 Preferences，默认关）。关着时只留
+   * `/debug/ping` 和 `/debug/mcp`（查询/切换），其余一律 403。
+   *
+   * ⛔ 端口本身**始终在听**：没有这个口就没法把开关打开（HAP 没有原生设置界面）。
+   *    关着的时候能做的只有「读开关 / 改开关」，拿到 eval 口必须先显式打开。
+   */
+  enabled: boolean = false;
+  /** 开关变化时回调（Index 负责落盘）；参数是切换后的值 */
+  onToggled: (on: boolean) => void = (on: boolean) => {};
 
   private server: socket.TCPSocketServer | undefined = undefined;
   private port: number = 0;
@@ -260,6 +301,30 @@ export class DebugServer {
     const route = q >= 0 ? path.substring(0, q) : path;
     const query = q >= 0 ? path.substring(q + 1) : '';
 
+    if (route === '/debug/mcp') {
+      const on = queryOf(query, 'on');
+      if (on === '1' || on === 'true' || on === '0' || on === 'false') {
+        const next = on === '1' || on === 'true';
+        if (next !== this.enabled) {
+          this.enabled = next;
+          dlog('boot', `debug mcp ${next ? 'enabled' : 'disabled'}`);
+          try {
+            this.onToggled(next);
+          } catch (e) {
+            dlog('err', `mcp toggle persist failed: ${(e as Error).message}`);
+          }
+        }
+      }
+      this.writeText(client, 200, 'application/json; charset=utf-8',
+        `{"ok":true,"enabled":${this.enabled}}`);
+      return;
+    }
+    // 关着的时候只放行 ping / 开关本身，其余（日志、截图、eval、MCP）统统拒绝
+    if (!this.enabled) {
+      this.writeText(client, 403, 'application/json; charset=utf-8',
+        '{"ok":false,"error":"debug disabled","hint":"GET /debug/mcp?on=1 打开"}');
+      return;
+    }
     if (route === '/debug/ping') {
       this.writeText(client, 200, 'application/json; charset=utf-8',
         `{"ok":true,"t":${Date.now()},"port":${this.port}}`);
@@ -298,12 +363,37 @@ export class DebugServer {
           '{"ok":false,"error":"js is empty"}');
         return;
       }
-      this.evalJs(js, (okValue: boolean, value: string) => {
-        this.writeText(client, 200, 'application/json; charset=utf-8',
-          JSON.stringify({ ok: okValue, value: value }));
-      });
+      const r = await this.evalWithTimeout(js);
+      this.writeText(client, 200, 'application/json; charset=utf-8',
+        JSON.stringify({ ok: r.ok, value: r.value }));
       return;
-    }    if (route === '/mcp') {
+    }
+    if (route === '/debug/click') {
+      const r = await this.evalWithTimeout(this.clickJs(queryOf(query, 'text'), intOf(queryOf(query, 'x'), 0),
+        intOf(queryOf(query, 'y'), 0)));
+      this.writeText(client, 200, 'application/json; charset=utf-8',
+        JSON.stringify({ ok: r.ok, value: r.value }));
+      return;
+    }
+    if (route === '/debug/key') {
+      const r = await this.evalWithTimeout(this.keyJs(queryOf(query, 'k'), intOf(queryOf(query, 'n'), 1)));
+      this.writeText(client, 200, 'application/json; charset=utf-8',
+        JSON.stringify({ ok: r.ok, value: r.value }));
+      return;
+    }
+    if (route === '/debug/goto') {
+      const target = queryOf(query, 'url');
+      if (!target) {
+        this.writeText(client, 400, 'application/json; charset=utf-8',
+          '{"ok":false,"error":"url is empty"}');
+        return;
+      }
+      const r = await this.evalWithTimeout(this.gotoJs(target));
+      this.writeText(client, 200, 'application/json; charset=utf-8',
+        JSON.stringify({ ok: r.ok, value: r.value }));
+      return;
+    }
+    if (route === '/mcp') {
       if (method !== 'POST') {
         this.writeText(client, 405, 'application/json; charset=utf-8',
           '{"ok":false,"error":"POST only"}');
@@ -314,6 +404,93 @@ export class DebugServer {
     }
     this.writeText(client, 404, 'application/json; charset=utf-8',
       `{"ok":false,"error":"no route ${route}"}`);
+  }
+
+  /* ---------------- 动作：求值 / 点击 / 按键 / 跳转 ---------------- */
+
+  /** 带超时的 eval：回调不来也要有回包，别把连接挂死（见 EVAL_TIMEOUT_MS） */
+  private evalWithTimeout(js: string): Promise<EvalResult> {
+    return new Promise<EvalResult>((resolve: (r: EvalResult) => void) => {
+      let done = false;
+      const timer = setTimeout(() => {
+        if (done) {
+          return;
+        }
+        done = true;
+        resolve({ ok: false, value: 'eval timeout' });
+      }, EVAL_TIMEOUT_MS);
+      this.evalJs(js, (okValue: boolean, value: string) => {
+        if (done) {
+          return;
+        }
+        done = true;
+        clearTimeout(timer);
+        resolve({ ok: okValue, value: value });
+      });
+    });
+  }
+
+  /**
+   * 「按文字点一下」/「按坐标点一下」。
+   *
+   * ⛔ 派发**必须放进 setTimeout**：runJavaScript 跑在 UI 线程上，同步派发一个事件
+   *    如果让页面在同一个调用栈里再回调原生桥，就会原地死锁（2026-11-29 踩到，
+   *    整个调试口假死、ping 都不回）。延到下一个任务里，runJavaScript 先返回，
+   *    事件再落地，桥调用才是合法时序。
+   * ⛔ 触摸和鼠标都发：这套 runtime 的按钮有的只听 `pointerdown/up`，有的只听 `click`。
+   */
+  private clickJs(text: string, x: number, y: number): string {
+    return '(function(){' +
+      'var t=' + JSON.stringify(text) + ',px=' + x + ',py=' + y + ';' +
+      'var el=null;' +
+      'if(t){var all=document.querySelectorAll("body *");' +
+      'for(var i=0;i<all.length;i++){var n=all[i];' +
+      'if(n.children.length===0&&(n.textContent||"").trim()===t){el=n;break;}}}' +
+      'var x=px,y=py;' +
+      'if(px<=0||py<=0){if(!el)return "not found: "+t;var r=el.getBoundingClientRect();' +
+      'x=r.left+r.width/2;y=r.top+r.height/2;}' +
+      'var target=el||document.elementFromPoint(x,y)||document.body;' +
+      'setTimeout(function(){' +
+      'var d={bubbles:true,cancelable:true,clientX:x,clientY:y,button:0,buttons:1,' +
+      'pointerId:1,isPrimary:true,pointerType:"mouse"};' +
+      'try{target.dispatchEvent(new PointerEvent("pointerdown",d));}catch(e){}' +
+      'target.dispatchEvent(new MouseEvent("mousedown",d));' +
+      'var u={bubbles:true,cancelable:true,clientX:x,clientY:y,button:0,buttons:0};' +
+      'try{target.dispatchEvent(new PointerEvent("pointerup",u));}catch(e){}' +
+      'target.dispatchEvent(new MouseEvent("mouseup",u));' +
+      'target.dispatchEvent(new MouseEvent("click",u));' +
+      '},0);' +
+      'return "click "+Math.round(x)+","+Math.round(y)+(el?" on "+el.tagName:"");' +
+      '})()';
+  }
+
+  /**
+   * 发一个方向键/Enter/Esc（电视端走的是 `keyCode`，不是 `key`）。
+   *
+   * ⛔ `KeyboardEvent` 构造函数里给的 `keyCode` 会被内核丢掉（只读遗留属性），
+   *    必须 `defineProperty` 补一个 getter，否则页面读到 0 当没按。
+   */
+  private keyJs(key: string, times: number): string {
+    const n = times > 0 && times <= 20 ? times : 1;
+    return '(function(){' +
+      'var m={ArrowUp:38,ArrowDown:40,ArrowLeft:37,ArrowRight:39,Enter:13,Escape:27,Backspace:8,Space:32,Tab:9};' +
+      'var k=' + JSON.stringify(key) + ',code=m[k]||0,n=' + n + ',i=0;' +
+      'var fire=function(){' +
+      'var mk=function(type){var e=new KeyboardEvent(type,{key:k,code:k,bubbles:true,cancelable:true});' +
+      'try{Object.defineProperty(e,"keyCode",{get:function(){return code}});' +
+      'Object.defineProperty(e,"which",{get:function(){return code}});}catch(x){}return e;};' +
+      'var t=document.activeElement||document.body;' +
+      't.dispatchEvent(mk("keydown"));t.dispatchEvent(mk("keyup"));};' +
+      'var step=function(){if(i++>=n)return;fire();setTimeout(step,80);};' +
+      'setTimeout(step,0);' +
+      'return "key "+k+" x"+n;' +
+      '})()';
+  }
+
+  /** 页面内跳转（deeplink / 换快应用都靠它；url 用绝对地址） */
+  private gotoJs(url: string): string {
+    return '(function(){var u=' + JSON.stringify(url) + ';' +
+      'setTimeout(function(){location.href=u;},0);return "goto "+u;})()';
   }
 
   /* ---------------- MCP ---------------- */
@@ -376,6 +553,14 @@ export class DebugServer {
         '"since":{"type":"number"}},"required":[]}},' +
         '{"name":"eval_js","description":"在页面 webview 里执行一段 JS 并返回结果",' +
         '"inputSchema":{"type":"object","properties":{"js":{"type":"string"}},"required":["js"]}},' +
+        '{"name":"click","description":"点击页面元素（按文字）或坐标；文字取最内层完全匹配的节点",' +
+        '"inputSchema":{"type":"object","properties":{"text":{"type":"string"},' +
+        '"x":{"type":"number"},"y":{"type":"number"}},"required":[]}},' +
+        '{"name":"key","description":"发送遥控器按键：ArrowUp/ArrowDown/ArrowLeft/ArrowRight/Enter/Escape/Backspace",' +
+        '"inputSchema":{"type":"object","properties":{"key":{"type":"string"},' +
+        '"times":{"type":"number"}},"required":["key"]}},' +
+        '{"name":"deeplink","description":"让页面跳转（切快应用 / 带参数重开都可用），url 填绝对地址",' +
+        '"inputSchema":{"type":"object","properties":{"url":{"type":"string"}},"required":["url"]}},' +
         '{"name":"pad_stats","description":"手柄 UDP 收包读数（recv/applied/seqGap/mask）",' +
         '"inputSchema":{"type":"object","properties":{},"required":[]}}]';
       this.writeText(client, 200, 'application/json; charset=utf-8',
@@ -434,9 +619,43 @@ export class DebugServer {
           this.mcpToolError(client, idJson, 'js is empty');
           return;
         }
-        this.evalJs(js, (okValue: boolean, value: string) => {
-          this.mcpText(client, idJson, JSON.stringify({ ok: okValue, value: value }));
-        });
+        const r = await this.evalWithTimeout(js);
+        this.mcpText(client, idJson, JSON.stringify({ ok: r.ok, value: r.value }));
+        return;
+      }
+      if (name === 'click') {
+        const tv = args['text'];
+        const text = tv === undefined || tv === null ? '' : String(tv);
+        const x = numArg(args['x'], 0);
+        const y = numArg(args['y'], 0);
+        if (text.length === 0 && (x <= 0 || y <= 0)) {
+          this.mcpToolError(client, idJson, 'need text or x/y');
+          return;
+        }
+        const r = await this.evalWithTimeout(this.clickJs(text, x, y));
+        this.mcpText(client, idJson, JSON.stringify({ ok: r.ok, value: r.value }));
+        return;
+      }
+      if (name === 'key') {
+        const kv = args['key'];
+        const key = kv === undefined || kv === null ? '' : String(kv);
+        if (key.length === 0) {
+          this.mcpToolError(client, idJson, 'key is empty');
+          return;
+        }
+        const r = await this.evalWithTimeout(this.keyJs(key, numArg(args['times'], 1)));
+        this.mcpText(client, idJson, JSON.stringify({ ok: r.ok, value: r.value }));
+        return;
+      }
+      if (name === 'deeplink') {
+        const uv = args['url'];
+        const url = uv === undefined || uv === null ? '' : String(uv);
+        if (url.length === 0) {
+          this.mcpToolError(client, idJson, 'url is empty');
+          return;
+        }
+        const r = await this.evalWithTimeout(this.gotoJs(url));
+        this.mcpText(client, idJson, JSON.stringify({ ok: r.ok, value: r.value }));
         return;
       }
       this.mcpToolError(client, idJson, `unknown tool: ${name}`);

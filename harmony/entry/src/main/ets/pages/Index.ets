@@ -6,6 +6,7 @@ import { InvokeRouter } from '../bridge/InvokeRouter';
 import { NapiBridge } from '../bridge/NapiBridge';
 import { PadUdp } from '../bridge/PadUdp';
 import { DebugServer } from '../bridge/DebugServer';
+import { loadMcpEnabled, saveMcpEnabled } from '../bridge/DebugConfig';
 import { dlog } from '../bridge/DebugLog';
 import { resolveLanIp } from '../bridge/NetInfo';
 import { TAURI_SHIM_JS } from '../bridge/TauriShim';
@@ -112,8 +113,20 @@ struct Index {
         cb(false, (e as BusinessError).message);
       }
     };
+    /*
+     * 调试面开关：默认关，打开后持久到 Preferences（下次启动仍是开）。
+     * 端口始终在听 —— 关着时只有 /debug/ping 与 /debug/mcp 能用，
+     * 否则没有入口把它打开（HAP 没有原生设置页）。
+     */
+    const debugCtx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    this.debug.enabled = loadMcpEnabled(debugCtx);
+    this.debug.onToggled = (on: boolean) => {
+      saveMcpEnabled(debugCtx, on);
+    };
     this.debug.start().then((port: number) => {
-      dlog('boot', port > 0 ? `debug http://127.0.0.1:${port}/debug/ping` : 'debug server off');
+      dlog('boot', port > 0
+        ? `debug http://127.0.0.1:${port}/debug/ping (mcp ${this.debug.enabled ? 'on' : 'off'})`
+        : 'debug server off');
     }).catch((e: BusinessError) => {
       dlog('boot', `debug server failed: ${e.message}`);
     });

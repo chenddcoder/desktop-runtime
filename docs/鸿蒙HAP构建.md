@@ -279,13 +279,24 @@ ArkTS 侧（`harmony/entry/src/main/ets/`）：
 | `bridge/ProxyHttp.ets` | `proxy_http`（`@ohos.net.http` + SSRF 拦截） |
 | `bridge/PadUdp.ets` | 手柄 UDP 5991（`seq,mask,t,seat` → `pad://input`；ping 回 `ack,-1,2` 宣告双座） |
 | `bridge/DebugLog.ets` | 600 行环形日志（web console / 桥调用 / UDP 收包），给调试口和 MCP 用 |
-| `bridge/DebugServer.ets` | 本机调试口 `127.0.0.1:5993`：截图 / 日志 / eval / MCP |
+| `bridge/DebugServer.ets` | 本机调试口 `127.0.0.1:5993`：截图 / 日志 / eval / 点击 / 按键 / 跳转 / MCP |
+| `bridge/DebugConfig.ets` | 调试面开关持久化（Preferences，**默认关**） |
 | `pages/Index.ets` | ArkWeb 容器、rawfile 拦截、事件泵、退出 |
 
 ## 10. 自检口（截图 / 日志 / MCP）
 
 沙盒里的 shell 读不到 `hilog`（`hilog -x` 回 permission denied），也调不到 `snapshot_display`。
-应用自己在**回环地址**起一个调试口，本机 `curl` 即可取现场：
+应用自己在**回环地址**起一个调试口，本机 `curl` 即可取现场。
+
+**开关默认关**（装完不会有 eval 口）。端口始终在听，但只放行 ping 与开关：
+
+```bash
+curl -s 'http://127.0.0.1:5993/debug/mcp'          # {"ok":true,"enabled":false}
+curl -s 'http://127.0.0.1:5993/debug/mcp?on=1'     # 打开并落盘，重启仍为开
+curl -s 'http://127.0.0.1:5993/debug/mcp?on=0'     # 关掉
+```
+
+关着时其余路由一律 403；打开后：
 
 ```bash
 curl -s http://127.0.0.1:5993/debug/ping
@@ -293,6 +304,9 @@ curl -s 'http://127.0.0.1:5993/debug/log?limit=200'          # 或用 since=<毫
 curl -s http://127.0.0.1:5993/debug/stat                      # 手柄 recv/applied/seqGap/mask
 curl -s -o /tmp/tv.png http://127.0.0.1:5993/debug/shot
 curl -s 'http://127.0.0.1:5993/debug/eval?js=encodeURIComponent(location.href)'
+curl -s 'http://127.0.0.1:5993/debug/click?text=NES%20%E6%A8%A1%E6%8B%9F%E5%99%A8'
+curl -s 'http://127.0.0.1:5993/debug/key?k=ArrowDown&n=2'
+curl -s 'http://127.0.0.1:5993/debug/goto?url=...'
 ```
 
 `/mcp` 是同一份能力的 MCP（JSON-RPC，POST），工具：
@@ -303,10 +317,11 @@ curl -s 'http://127.0.0.1:5993/debug/eval?js=encodeURIComponent(location.href)'
 | `logs` | 环形日志（`limit` / `since`） |
 | `eval_js` | 在 webview 里执行 JS，返回结果 |
 | `pad_stats` | 手柄 UDP 读数 |
+| `click` | 按文字（最内层完全匹配）或坐标点一下 |
+| `key` | 发遥控器键：`ArrowUp/Down/Left/Right`、`Enter`、`Escape`、`Backspace`（`times` 连发） |
+| `deeplink` | 页面跳转（切快应用 / 带参数重开），`url` 填绝对地址 |
 
-```bash
-curl -s http://127.0.0.1:5993/mcp -H 'content-type: application/json' \
-  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"pad_stats","arguments":{}}}'
-```
+⛔ 点击/按键的派发必须延到 `setTimeout(0)`：在 `runJavaScript` 的同一个调用栈里同步派发，
+页面如果反手再调原生桥就会死锁，整个调试口连 ping 都不回（2026-11-29 实测）。
 
 ⛔ 只绑 `127.0.0.1`：`eval_js` 等于任意代码执行，绝不能被同 Wi-Fi 的其他设备访问到。
