@@ -9,6 +9,8 @@ pub mod http_download;
 pub mod media_proxy;
 // 手机手柄 UDP 5991 —— 补 Android 侧 PadModule（桌面壳没有插件）
 pub mod pad;
+// 手机 → 桌面壳 卡带推送 UDP 5992 —— 补 Android 侧 RomModule（手机已只走这条）
+pub mod rom;
 pub mod proxy;
 pub mod webdav;
 
@@ -419,9 +421,20 @@ fn main() {
             // 手机手柄 UDP 5991：VES 快应用的 PadModule 在桌面端的等价物（协议完全一致）
             pad::pad_start,
             pad::pad_stats,
+            // 浮层快通道（9 字段零计算）：与插件 `PadModule.padHud()` 同形，
+            // `pad-hud-fields.ts::applyHudFields` 两端共用一份解析
+            pad::pad_hud,
             pad::pad_target,
             pad::pad_stop,
-            pad::pad_reset
+            pad::pad_reset,
+            // 手机 → 桌面壳 卡带推送 UDP 5992：plugin-wasm 的 RomModule 在桌面端的等价物
+            // （手机端已改成只走 UDP 5992，没有它桌面端一盘卡带都投不进来）
+            rom::rom_start,
+            rom::rom_stats,
+            rom::rom_stop,
+            rom::rom_list,
+            rom::rom_load,
+            rom::rom_delete
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

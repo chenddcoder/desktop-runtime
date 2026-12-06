@@ -5,6 +5,8 @@
 //! 手机 → 电视   "seq,mask"              1P（旧手机只发两段）
 //!               "seq,mask,t"            第 3 段是手机毫秒戳，只进日志，不算延迟
 //!               "seq,mask,t,seat"       seat = 0/1（新手机才发）
+//!               "seq,mask,t,seat,ang,rad"  v2：摇杆极坐标（ang 0..359 视觉角度、
+//!                                       rad 0..100 行程）。**必须成对、且必须跟在 seat 后面**
 //! 电视 → 手机   "ack,seq[,seat]"        原样回传序号 + 实际座位（旧手机只读前两段）
 //! 探活          手机发 "ping"，电视回 "ack,-1,2"（2 = 支持的座位数，不碰按键）
 //! ```
@@ -38,8 +40,11 @@ use tauri::{AppHandle, Emitter};
 /// 手机端写死的端口。被占就顺延（见 PREFERRED_PORT..+PORT_SCAN）
 const PREFERRED_PORT: u16 = 5991;
 const PORT_SCAN: u16 = 10;
-/// 单包上限：手柄包最多几十字节，64 字节足够，超了直接丢
+/// 单包上限：v2 加了 ang/rad 两段，最坏 `9999,255,<13位戳>,1,359,100` = 32 字节；
+/// 64 字节仍有余量，超了一律丢（多半是别的探测器在敲 5991）
 const MAX_PACKET: usize = 64;
+/// 多久没收到某座的包就算它下线（与 `pad-udp-const.ts::PAD_UDP_IDLE_MS` 同口径）
+const IDLE_MS: u64 = 3000;
 
 #[derive(Clone, Debug, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -67,8 +72,48 @@ pub struct PadStats {
     pub last_recv_ago_ms: u64,
     /// 最近一个包的位图（seat0；桌面轮询兜底只还原 1P，2P 靠事件里的 seat）
     pub mask: u32,
+    /*
+     * 下面这几项是为了让 `pad-hud-fields.ts::applyHudFields` 能**原样**吃本结构：
+     * 那份解析是 `padStats` 与 `padHud` 共用的，字段名对齐插件（`mask0` / `ang0` /
+     * `seat0On`…）就不再需要桌面端另写一套。⛔ 改名字要同步那份解析。
+     */
+    /// 每座最后一次写进内核的位图
+    pub mask0: u32,
+    pub mask1: u32,
+    /// 每座最后的摇杆极坐标。**-1 = 还没收到过**（0 是合法值，不能当"没有"）
+    pub ang0: i32,
+    pub rad0: i32,
+    pub ang1: i32,
+    pub rad1: i32,
+    /// 每座在线（3 s 租约内）
+    pub seat0_on: bool,
+    pub seat1_on: bool,
+    /// 支持几座（手机据此决定能否选 2P）
+    pub seat2_ok: bool,
     pub target: String,
     pub error: String,
+}
+
+/// `padHud` 的回包 —— 只 9 个字段、零计算（对齐插件 `PadModule.padHud()`）。
+///
+/// 为什么单开一个方法：`pad_stats` 要锁、要拷一堆字符串；浮层 60 ms 拉一次时，
+/// 跨桥往返本身就可能超过间隔，读数一次比一次旧（表现是「浮层比手慢半拍」）。
+#[derive(Clone, Debug, Serialize, Default)]
+pub struct PadHud {
+    /// 每座最后一次写进内核的位图
+    pub m0: u32,
+    pub m1: u32,
+    /// 1P 摇杆极坐标。**-1 = 还没收到过**
+    pub g0: i32,
+    pub r0: i32,
+    /// 每座在线（3 s 租约内）
+    pub on0: bool,
+    pub on1: bool,
+    /// 5991 在听
+    pub run: bool,
+    pub recv: u64,
+    /// 距上次收包（ms）；0 = 从来没收到过
+    pub ago: u64,
 }
 
 struct PadRt {
@@ -76,6 +121,11 @@ struct PadRt {
     port: u16,
     /// 按座位各存一份最近位图：位图没变就不推事件
     masks: [u32; 2],
+    /// 每座最后的摇杆极坐标（-1 = 还没收到过）
+    angs: [i32; 2],
+    rads: [i32; 2],
+    /// 每座最后一次收包时刻（3 s 租约判在线用；别拿全局 `last_recv` 顶）
+    seat_at: [Option<Instant>; 2],
     recv: u64,
     applied: u64,
     seq_gap: u64,
@@ -94,6 +144,9 @@ impl Default for PadRt {
             running: false,
             port: 0,
             masks: [0, 0],
+            angs: [-1, -1],
+            rads: [-1, -1],
+            seat_at: [None, None],
             recv: 0,
             applied: 0,
             seq_gap: 0,
@@ -112,15 +165,36 @@ fn rt() -> &'static Mutex<PadRt> {
     RT.get_or_init(|| Mutex::new(PadRt::default()))
 }
 
-/// 解析 `seq,mask[,t[,seat]]`。
+/// 一个手柄包（协议 v2）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PadPacket {
+    seq: i64,
+    mask: u32,
+    seat: u8,
+    /// 摇杆极坐标 `(ang 0..359 视觉角度, rad 0..100 行程百分比)`。
+    /// `None` = 这一包没带 / 只带了一半 / 越界 —— 都按「整对没带」处理（见下）。
+    polar: Option<(i32, i32)>,
+}
+
+/// 解析 `seq,mask[,t[,seat[,ang,rad]]]`。
 ///
-/// 任何一段不合法就整包判死（宁可丢一包，也不要把错位数据当按键）。
-/// 第 3 段（时间戳）只用于日志；第 4 段 `seat` 缺省为 0（旧手机只发 2~3 段）。
-fn parse_packet(text: &str) -> Option<(i64, u32, u8)> {
+/// 任何一段不合法就整包判死（宁可丢一包，也不要把错位数据当按键）：
+///   · `seq` / `mask` 缺失或非整数 → 整包丢；
+///   · 第 4 段 `seat` 非 0/1 → 整包丢（绝不把 2P 串到 1P）；
+///   · 第 5/6 段 `ang,rad` **只影响 polar**，不牵连按键 —— 坐标错了不该连按键一起丢。
+///
+/// ⛔ 三条口径（照 `docs/手机手柄-通讯协议.md` §2.4，改这里要同步电视端文档）：
+///   1. 第 5、6 段**必须成对**。只有 `ang` 没有 `rad` ⇒ 按「整对没带」处理：
+///      只画角度会让杆头卡在最外圈，比不画更误导。
+///   2. 极坐标**只允许跟在 seat 后面**。这里是按位置逐段消费的，位置错了自然读不到 ——
+///      也正因如此，`parse_packet` 绝不能"智能地"把第 5 段当 seat 兜住。
+///   3. `ang = 0` 是合法值（正右/回中），"没有"只认 `-1`。
+fn parse_packet(text: &str) -> Option<PadPacket> {
     let mut it = text.trim().split(',');
     let seq: i64 = it.next()?.trim().parse().ok()?;
     let mask: u32 = it.next()?.trim().parse().ok()?;
     let mut seat: u8 = 0;
+    let mut polar: Option<(i32, i32)> = None;
     if let Some(ts) = it.next() {
         // 第三段存在时再看有没有第四段；`ts` 本身只进日志，不校验
         let _ = ts;
@@ -130,9 +204,22 @@ fn parse_packet(text: &str) -> Option<(i64, u32, u8)> {
                 return None; // 非法座位整包丢弃，绝不把 2P 串到 1P
             }
             seat = v as u8;
+            // 第 5、6 段：成对才认；越界按"没带"处理（不丢按键）
+            if let (Some(a), Some(r)) = (it.next(), it.next()) {
+                if let (Ok(ang), Ok(rad)) = (a.trim().parse::<i32>(), r.trim().parse::<i32>()) {
+                    if (0..=359).contains(&ang) && (0..=100).contains(&rad) {
+                        polar = Some((ang, rad));
+                    }
+                }
+            }
         }
     }
-    Some((seq, mask, seat))
+    Some(PadPacket {
+        seq,
+        mask,
+        seat,
+        polar,
+    })
 }
 
 /// 位图 → 8 个键（0/1）。顺序与 `pad-core.ts` 的 `b[]` 一致：
@@ -194,7 +281,7 @@ fn spawn_loop(app: AppHandle, sock: UdpSocket, stop: Arc<AtomicBool>) {
                     continue;
                 }
 
-                let (seq, mask, seat) = match parse_packet(text) {
+                let pkt = match parse_packet(text) {
                     Some(v) => v,
                     None => {
                         let mut g = rt().lock().unwrap_or_else(|e| e.into_inner());
@@ -202,6 +289,7 @@ fn spawn_loop(app: AppHandle, sock: UdpSocket, stop: Arc<AtomicBool>) {
                         continue;
                     }
                 };
+                let PadPacket { seq, mask, seat, polar } = pkt;
 
                 // 先回执再记状态：手机侧 800ms 超时回收，回执越早越好。
                 // 带回实际座位，手机据此提示「座位被占」/决定 1P、2P。
@@ -222,6 +310,12 @@ fn spawn_loop(app: AppHandle, sock: UdpSocket, stop: Arc<AtomicBool>) {
                     let si = seat as usize;
                     let changed = g.masks[si] != mask;
                     g.masks[si] = mask;
+                    if let Some((ang, rad)) = polar {
+                        g.angs[si] = ang;
+                        g.rads[si] = rad;
+                    }
+                    /* 每座各自的收包时刻：3 s 租约判在线不能拿全局的顶 */
+                    g.seat_at[si] = Some(Instant::now());
                     if changed {
                         g.applied += 1;
                     }
@@ -229,12 +323,20 @@ fn spawn_loop(app: AppHandle, sock: UdpSocket, stop: Arc<AtomicBool>) {
                 };
 
                 /*
+                 * 极坐标要不要推事件：只看"这一包带了没带"，**不看位图变没变**。
+                 * ⛔ 摇杆在死区边缘来回时钟方向不变（mask 一直是同一个方向位），
+                 *    只按 changed 推的话杆头会僵在第一次的角度上。手机端对"值没变"
+                 *    的包会省略第 5/6 段，所以带坐标的包本身就是变化信号。
+                 */
+                let want_emit = changed || polar.is_some();
+
+                /*
                  * 只在**位图变化**时推事件。
                  * 手机松手后仍然按 20Hz 发中立包（mask=0），逐包推会把 webview 的
                  * 事件队列喂成噪音，而 JS 侧拿到的状态完全一样。
                  * 变化时推一次就够 —— 对齐「按下/抬起」这两个瞬间。
                  */
-                if changed {
+                if want_emit {
                     let _ = app.emit(
                         "pad://input",
                         serde_json::json!({
@@ -242,6 +344,10 @@ fn spawn_loop(app: AppHandle, sock: UdpSocket, stop: Arc<AtomicBool>) {
                             "bits": bits_of(mask).to_vec(),
                             "seq": seq,
                             "seat": seat,
+                            /* v2：没带坐标时是 null，JS 侧据此不覆盖上一次的杆头位置
+                             * （`json!` 会把 Option 序列化成值 / null） */
+                            "ang": polar.map(|(a, _)| a),
+                            "rad": polar.map(|(_, r)| r),
                         }),
                     );
                 }
@@ -329,8 +435,52 @@ pub fn pad_stats() -> PadStats {
             .map(|t| t.elapsed().as_millis().min(u64::MAX as u128) as u64)
             .unwrap_or(0),
         mask: g.masks[0],
+        mask0: g.masks[0],
+        mask1: g.masks[1],
+        ang0: g.angs[0],
+        rad0: g.rads[0],
+        ang1: g.angs[1],
+        rad1: g.rads[1],
+        seat0_on: seat_on(&g, 0),
+        seat1_on: seat_on(&g, 1),
+        // 桌面端内核在 JS 里，双打靠 padStates[1]，所以 2 座随时可用
+        seat2_ok: true,
         target: g.target.clone(),
         error: g.error.clone(),
+    }
+}
+
+/// 某座是否在线：3 s 租约内收到过它自己的包。
+///
+/// ⛔ 不能拿全局 `last_recv` 顶：1P 一直按着、2P 松手走人时，全局永远是"刚收到"，
+///    2P 会一直显示在线。桌面端浮层分座显示，这一条必须按座算。
+fn seat_on(g: &PadRt, i: usize) -> bool {
+    g.seat_at[i]
+        .map(|t| t.elapsed().as_millis() < IDLE_MS as u128)
+        .unwrap_or(false)
+}
+
+/// 浮层快通道：9 个字段、零计算。
+///
+/// 与插件 `PadModule.padHud()` 同形（`m0/m1/g0/r0/on0/on1/run/recv/ago`），
+/// `pad-hud-fields.ts::applyHudFields` 直接吃 —— 桌面端因此和真机共用同一份解析，
+/// 不会出现"两端字段口径慢慢漂开"。
+#[tauri::command]
+pub fn pad_hud() -> PadHud {
+    let g = rt().lock().unwrap_or_else(|e| e.into_inner());
+    PadHud {
+        m0: g.masks[0],
+        m1: g.masks[1],
+        g0: g.angs[0],
+        r0: g.rads[0],
+        on0: seat_on(&g, 0),
+        on1: seat_on(&g, 1),
+        run: g.running,
+        recv: g.recv,
+        ago: g
+            .last_recv
+            .map(|t| t.elapsed().as_millis().min(u64::MAX as u128) as u64)
+            .unwrap_or(0),
     }
 }
 
@@ -370,6 +520,11 @@ pub fn pad_reset() -> bool {
     g.dropped = 0;
     g.last_seq = -1;
     g.masks = [0, 0];
+    /* ⛔ 极坐标回 -1（"还没收到过"），不是 0：0 是合法角度（正右/回中），
+       回 0 会让浮层把杆头画到正右满行程，比不画更糟（协议 §2.4） */
+    g.angs = [-1, -1];
+    g.rads = [-1, -1];
+    g.seat_at = [None, None];
     g.last_recv = None;
     true
 }
@@ -379,15 +534,42 @@ pub fn pad_reset() -> bool {
 mod tests {
     use super::*;
 
+    /// 造一个"只关心 seq/mask/seat、没有极坐标"的包，省得每条断言都写全字段
+    fn pk(seq: i64, mask: u32, seat: u8) -> PadPacket {
+        PadPacket { seq, mask, seat, polar: None }
+    }
+
     #[test]
     fn parse_ok() {
         // 旧手机：2 段 / 3 段，座位缺省 0
-        assert_eq!(parse_packet("12,96"), Some((12, 96, 0)));
-        assert_eq!(parse_packet("12,96,1730000000000"), Some((12, 96, 0)));
-        assert_eq!(parse_packet(" 7 , 8 ,0"), Some((7, 8, 0)));
+        assert_eq!(parse_packet("12,96"), Some(pk(12, 96, 0)));
+        assert_eq!(parse_packet("12,96,1730000000000"), Some(pk(12, 96, 0)));
+        assert_eq!(parse_packet(" 7 , 8 ,0"), Some(pk(7, 8, 0)));
         // 新手机：第 4 段带座位
-        assert_eq!(parse_packet("12,96,1730000000000,1"), Some((12, 96, 1)));
-        assert_eq!(parse_packet("12,96,0,0"), Some((12, 96, 0)));
+        assert_eq!(parse_packet("12,96,1730000000000,1"), Some(pk(12, 96, 1)));
+        assert_eq!(parse_packet("12,96,0,0"), Some(pk(12, 96, 0)));
+    }
+
+    /// v2 摇杆极坐标（协议 §2.4）。⛔ 这里守住的是"坐标错了不能连按键一起丢"
+    #[test]
+    fn parse_polar() {
+        // 成对出现 → 认
+        assert_eq!(
+            parse_packet("12,96,1730000000000,0,284,83"),
+            Some(PadPacket { seq: 12, mask: 96, seat: 0, polar: Some((284, 83)) })
+        );
+        // 边界值：ang 0（正右/回中）与 359、rad 0 与 100 都是合法值，不能当"没有"
+        assert_eq!(parse_packet("1,0,0,0,0,0").map(|p| p.polar), Some(Some((0, 0))));
+        assert_eq!(parse_packet("1,0,0,1,359,100").map(|p| p.polar), Some(Some((359, 100))));
+        // 只带一半（缺 rad / 缺 ang）→ 整对当没带，**但按键照常**
+        assert_eq!(parse_packet("12,96,0,0,284").map(|p| (p.mask, p.polar)), Some((96, None)));
+        assert_eq!(parse_packet("12,96,0,0,284,x").map(|p| (p.mask, p.polar)), Some((96, None)));
+        // 越界 → 当没带（不丢按键）
+        assert_eq!(parse_packet("1,0,0,0,360,50").map(|p| p.polar), Some(None));
+        assert_eq!(parse_packet("1,0,0,0,10,101").map(|p| p.polar), Some(None));
+        // ⛔ 没有 seat 就直接写坐标：位置敏感，第 5 段会被当成 seat 去校验
+        //    （"284" 非 0/1 ⇒ 整包丢）。手机端 `sendPadUdp` 也是这么防的。
+        assert_eq!(parse_packet("12,96,0,284,83"), None);
     }
 
     #[test]
@@ -425,7 +607,7 @@ mod tests {
         let mut buf = [0u8; MAX_PACKET + 1];
         let (n, _) = srv.recv_from(&mut buf).expect("recv");
         let text = std::str::from_utf8(&buf[..n]).unwrap();
-        assert_eq!(parse_packet(text), Some((3, 96, 0)));
+        assert_eq!(parse_packet(text), Some(pk(3, 96, 0)));
         // 回执走生产同一份格式
         srv.send_to(format!("ack,{}", 3).as_bytes(), cli.local_addr().unwrap()).ok();
         let (m, _) = cli.recv_from(&mut buf).expect("ack");

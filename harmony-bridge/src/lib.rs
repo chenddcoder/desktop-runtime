@@ -16,6 +16,7 @@ use napi_derive_ohos::napi;
 
 mod dlna;
 mod host;
+mod rom;
 mod webdav;
 
 /// 把 `Result<T, String>` 统一压成 JSON 字符串；错误走 `__error__`。
@@ -46,7 +47,8 @@ pub fn bridge_info() -> String {
         "name": "quickapp_bridge",
         "version": env!("CARGO_PKG_VERSION"),
         "profile": if cfg!(debug_assertions) { "debug" } else { "release" },
-        "modules": ["webdav"],
+        // ⛔ 手柄 UDP（pad）不在本 .so 里：那一条由 ArkTS 直收（60Hz，不能经轮询）
+        "modules": ["webdav", "dlna", "rom"],
     })
     .to_string()
 }
@@ -208,4 +210,58 @@ pub fn dlna_set_name(args_json: String) -> String {
 pub fn dlna_set_local_ip(ip: String) -> String {
     dlna::set_local_ip_hint(&ip);
     serde_json::json!({ "ok": true, "ip": ip }).to_string()
+}
+
+/* ---------------- 卡带推送（UDP 5992，`rom.rs`） ----------------
+ *
+ * 手机小程序把「投卡带」改成了 UDP 5992，桌面/鸿蒙都没有 `plugin-wasm` 的 `RomModule`，
+ * 端口就没人听 → 手机收到 ICMP port unreachable，报「电视没接包」。
+ * 这里把 `src-tauri/src/rom.rs` 暴露出来，协议与插件的 `RomModule` 逐字一致。
+ *
+ * ⛔ 落盘根走 `webdav_set_root` 设的那个（卡带落 `<root>/roms/`）：
+ *    页面读盘受 `es_read_file_base64` 的根目录限制，换个目录就读不回来。
+ *    所以 ArkTS 侧必须先 `webdav_set_root` 再 `rom_start`。
+ */
+
+/// 起监听。入参 `{"port":5992}`（可省）。返回 `{ok, port, dir, error}`。
+#[napi(js_name = "rom_start")]
+pub fn rom_start(args_json: String) -> String {
+    let args: serde_json::Value = serde_json::from_str(&args_json).unwrap_or(serde_json::Value::Null);
+    let port = args
+        .get("port")
+        .and_then(|v| v.as_u64())
+        .filter(|p| *p > 0 && *p <= 65535)
+        .map(|p| p as u16);
+    to_json(Ok(rom::rom_start(port)))
+}
+
+#[napi(js_name = "rom_stop")]
+pub fn rom_stop() -> String {
+    to_json(Ok(rom::rom_stop()))
+}
+
+/// 进度读数（首页 400ms 的探针按拍子拉一次）。字段与插件 `romStats` 同名。
+#[napi(js_name = "rom_stats")]
+pub fn rom_stats() -> String {
+    to_json(Ok(rom::rom_stats()))
+}
+
+/// 已落盘清单（分页；`|` 拼串与插件 `romList` 同口径）。
+/// 入参 `{"offset":0,"limit":0}`（0 = 默认 200，上限 500）。
+#[napi(js_name = "rom_list")]
+pub fn rom_list(args_json: String) -> String {
+    let args: serde_json::Value = serde_json::from_str(&args_json).unwrap_or(serde_json::Value::Null);
+    let num = |k: &str| args.get(k).and_then(|v| v.as_u64());
+    to_json(Ok(rom::rom_list(num("offset"), num("limit"))))
+}
+
+/// `plugin:<文件名>` → 整盘 base64。
+#[napi(js_name = "rom_load")]
+pub fn rom_load(name: String) -> String {
+    to_json(rom::rom_load(name))
+}
+
+#[napi(js_name = "rom_delete")]
+pub fn rom_delete(name: String) -> String {
+    to_json(Ok(rom::rom_delete(name)))
 }

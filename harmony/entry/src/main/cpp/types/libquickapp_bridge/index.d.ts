@@ -15,6 +15,13 @@ export const webdav_stop: () => string;
 export const webdav_info: () => string;
 export const es_read_file_base64: (path: string) => string;
 export const es_list_files: () => string;
+/* 卡带推送 UDP 5992（`harmony-bridge/src/rom.rs`，由 `src-tauri/src/rom.rs` 移植） */
+export const rom_start: (argsJson: string) => string;
+export const rom_stop: () => string;
+export const rom_stats: () => string;
+export const rom_list: (argsJson: string) => string;
+export const rom_load: (name: string) => string;
+export const rom_delete: (name: string) => string;
 export const dlna_set_root: (path: string) => string;
 export const dlna_set_local_ip: (ip: string) => string;
 export const dlna_start: (argsJson: string) => string;

@@ -11,6 +11,7 @@ const TAG = 'ToupingPad';
  * 协议与小程序 `utils/cast/channel.js` 逐字一致（改了手机端就收不到）：
  *   手机 → 大屏  `seq,mask,t`        1P（旧手机只发两段）
  *               `seq,mask,t,seat`     seat = 0/1（新手机才发第 4 段）
+ *               `seq,mask,t,seat,ang,rad`  v2 摇杆极坐标（成对、且必须跟在 seat 后）
  *   大屏 → 手机  `ack,seq[,seat]`     原样回传序号 + 实际座位
  *   探活         `ping` → `ack,-1,2`  第 3 段是**支持的座位数**，
  *                                    手机据此决定能不能选 2P（缺省 = 老电视，只给 1 座）
@@ -30,8 +31,13 @@ const TAG = 'ToupingPad';
 /** 手机端写死的端口。被占就顺延（与桌面端 PORT_SCAN 一致） */
 const PREFERRED_PORT: number = 5991;
 const PORT_SCAN: number = 10;
-/** 单包上限：手柄包最多几十字节 */
+/**
+ * 单包上限：v2 最坏是 `9999,255,<13 位戳>,1,359,100` = 32 字节，64 仍有余量。
+ * 超了直接丢（多半是别的探测器在敲 5991）。
+ */
 const MAX_PACKET: number = 64;
+/** 多久没收到某座的包就算它下线（与 `pad-udp-const.ts::PAD_UDP_IDLE_MS` 同口径） */
+const IDLE_MS: number = 3000;
 
 export interface PadInfo {
   ok: boolean;
@@ -50,8 +56,44 @@ export interface PadStats {
   /** 距离最近一次收包的毫秒数；**从没收到过是 0**（JS 侧判活先要求 recv > 0） */
   lastRecvAgoMs: number;
   mask: number;
+  /*
+   * 与插件 `PadModule.padStats()` 同名同义 —— `pad-hud-fields.ts::applyHudFields`
+   * 是 `padStats` 与 `padHud` 共用的一份解析，这里名字对齐就不用给鸿蒙另写一套。
+   * ⛔ 改名字要同步那份解析（桌面 Rust `pad.rs` 也是同一份口径）。
+   */
+  mask0: number;
+  mask1: number;
+  /** 每座最后的摇杆极坐标。**-1 = 还没收到过**（0 是合法值，不能当"没有"） */
+  ang0: number;
+  rad0: number;
+  ang1: number;
+  rad1: number;
+  /** 每座在线（3 s 租约内） */
+  seat0On: boolean;
+  seat1On: boolean;
+  /** 支持几座（手机据此决定能否选 2P） */
+  seat2Ok: boolean;
   target: string;
   error: string;
+}
+
+/**
+ * 浮层快通道：只 9 个字段、零计算（对齐插件 `PadModule.padHud()` 与桌面 `pad.rs::pad_hud`）。
+ *
+ * ⛔ 不在这里排空任何统计：诊断数字仍归 `stats()`（`Play.vue` 里 2 s 一拍）。
+ */
+export interface PadHud {
+  m0: number;
+  m1: number;
+  /** 1P 摇杆极坐标。**-1 = 还没收到过** */
+  g0: number;
+  r0: number;
+  on0: boolean;
+  on1: boolean;
+  run: boolean;
+  recv: number;
+  /** 距上次收包（ms）；0 = 从来没收到过 */
+  ago: number;
 }
 
 /** 位图 → 8 个键。顺序与 `pad-core.ts` 的 `b[]` 一致：上、下、左、右、A、B、SELECT、START */
@@ -68,7 +110,16 @@ function bitsOf(mask: number): number[] {
   ];
 }
 
-/** 解析 `seq,mask[,t[,seat]]`；任何一段不合法整包判死（宁可丢一包，也不要把错位数据当按键） */
+/**
+ * 解析 `seq,mask[,t[,seat[,ang,rad]]]`。
+ *
+ * 任何一段不合法就整包判死（宁可丢一包，也不要把错位数据当按键）：
+ *   · `seq` / `mask` 或第 4 段 `seat` 不合法 → 整包丢（绝不把 2P 串到 1P）；
+ *   · 第 5/6 段 `ang,rad` **只影响极坐标**，不牵连按键（坐标错了不该连按键一起丢）。
+ *
+ * ⛔ 三条口径（协议 §2.4）：成对才算；只能跟在 seat 后面；`ang=0` 是合法值，
+ *    "没有"只认 `-1`。返回 `[seq, mask, seat, ang, rad]`（没带坐标时 ang/rad = -1）。
+ */
 function parsePacket(text: string): number[] | null {
   const parts = text.trim().split(',');
   if (parts.length < 2) {
@@ -84,6 +135,8 @@ function parsePacket(text: string): number[] | null {
   }
   // 第 3 段是手机毫秒戳，只进日志；第 4 段才是座位，缺省 0（旧手机只发 2~3 段）
   let seat = 0;
+  let ang = -1;
+  let rad = -1;
   if (parts.length >= 4) {
     const v = Number(parts[3].trim());
     // 非法座位整包丢弃，绝不把 2P 串到 1P
@@ -91,8 +144,24 @@ function parsePacket(text: string): number[] | null {
       return null;
     }
     seat = v;
+    // 第 5、6 段：成对才认；只有一半或越界都按"没带"处理（保留 -1）
+    if (parts.length >= 6) {
+      const a = Number(parts[4].trim());
+      const r = Number(parts[5].trim());
+      if (
+        Number.isInteger(a) &&
+        Number.isInteger(r) &&
+        a >= 0 &&
+        a <= 359 &&
+        r >= 0 &&
+        r <= 100
+      ) {
+        ang = a;
+        rad = r;
+      }
+    }
   }
-  return [seq, mask, seat];
+  return [seq, mask, seat, ang, rad];
 }
 
 function asciiOf(buf: ArrayBuffer): string | null {
@@ -118,6 +187,11 @@ export class PadUdp {
   private running: boolean = false;
   /** 按座位各存一份最近位图：位图没变就不推事件（两座互不干扰） */
   private masks: number[] = [0, 0];
+  /** 每座最后的摇杆极坐标（-1 = 还没收到过；0 是合法角度，不能当"没有"） */
+  private angs: number[] = [-1, -1];
+  private rads: number[] = [-1, -1];
+  /** 每座最后一次收包时刻（3 s 租约判在线用；别拿全局 lastRecvAt 顶） */
+  private seatAt: number[] = [0, 0];
   private recv: number = 0;
   private applied: number = 0;
   private seqGap: number = 0;
@@ -150,9 +224,50 @@ export class PadUdp {
       // ⛔ 没收到过包一律 0（不是 -1）：JS 侧判活先要求 recv > 0
       lastRecvAgoMs: this.lastRecvAt > 0 ? Date.now() - this.lastRecvAt : 0,
       mask: this.masks[0],
+      mask0: this.masks[0],
+      mask1: this.masks[1],
+      ang0: this.angs[0],
+      rad0: this.rads[0],
+      ang1: this.angs[1],
+      rad1: this.rads[1],
+      seat0On: this.seatOn(0),
+      seat1On: this.seatOn(1),
+      // 鸿蒙内核在页面 JS 里（WebWasmBackend），双打靠 padStates[1]，2 座随时可用
+      seat2Ok: true,
       target: this.target,
       error: this.error
     };
+  }
+
+  /**
+   * 浮层快通道（9 字段、零计算）—— 与桌面 `pad.rs::pad_hud` 逐字同形。
+   *
+   * ⛔ 这里**不排空采样、不算分位数、不拼字符串**：浮层 60 ms 拉一次，
+   *    任何多余的开销都会让读数一次比一次旧（"浮层比手慢半拍"）。
+   */
+  hud(): PadHud {
+    return {
+      m0: this.masks[0],
+      m1: this.masks[1],
+      g0: this.angs[0],
+      r0: this.rads[0],
+      on0: this.seatOn(0),
+      on1: this.seatOn(1),
+      run: this.running,
+      recv: this.recv,
+      ago: this.lastRecvAt > 0 ? Date.now() - this.lastRecvAt : 0
+    };
+  }
+
+  /**
+   * 某座是否在线：3 s 租约内收到过**它自己的**包。
+   *
+   * ⛔ 不能拿全局 `lastRecvAt` 顶：1P 一直按着、2P 松手走人时，全局永远是"刚收到"，
+   *    2P 会一直显示在线。浮层分座显示，这一条必须按座算。
+   */
+  private seatOn(i: number): boolean {
+    const at = this.seatAt[i];
+    return at > 0 && Date.now() - at < IDLE_MS;
   }
 
   /** 起监听（幂等）。已在听时直接返回当前信息，不重复 bind。 */
@@ -230,6 +345,9 @@ export class PadUdp {
     const seq = parsed[0];
     const mask = parsed[1];
     const seat = parsed[2];
+    /* -1 = 这一包没带（成对规则见 parsePacket） */
+    const ang = parsed[3];
+    const rad = parsed[4];
     // 先回执再记状态：手机侧 800ms 超时回收，回执越早越好。
     // 带回实际座位，手机据此显示「已坐上 1P/2P」。
     this.reply(udp, `ack,${seq},${seat}`, peer);
@@ -246,14 +364,39 @@ export class PadUdp {
     this.lastSeq = seq;
     const changed = this.masks[seat] !== mask;
     this.masks[seat] = mask;
-    if (!changed) {
-      // 松手后手机仍按 20Hz 发中立包（mask=0），逐包推会把 webview 事件队列喂成噪音
+    if (ang >= 0 && rad >= 0) {
+      this.angs[seat] = ang;
+      this.rads[seat] = rad;
+    }
+    /* 每座各自的收包时刻：3 s 租约判在线不能拿全局的顶 */
+    this.seatAt[seat] = Date.now();
+    /*
+     * 极坐标要不要推事件：只看"这一包带了没带"，**不看位图变没变**。
+     * ⛔ 摇杆在死区边缘来回时钟方向不变（mask 一直是同一个方向位），只按 changed
+     *    推的话杆头会僵在第一次的角度上。手机端对"值没变"的包会省略第 5/6 段，
+     *    所以**带坐标的包本身就是变化信号**。
+     * 松手后手机仍按 20Hz 发中立包（mask=0、不带坐标）——那些才是要挡掉的噪音。
+     */
+    if (!changed && ang < 0) {
       return;
     }
-    this.applied += 1;
+    if (changed) {
+      this.applied += 1;
+    }
     // 端到端排查的关键一行：哪个座位、什么位图、序号多少（SELECT=4、START=8）
-    dlog('pad', `seat=${seat} mask=${mask} seq=${seq}`);
-    this.emit('pad://input', JSON.stringify({ mask: mask, bits: bitsOf(mask), seq: seq, seat: seat }));
+    dlog('pad', `seat=${seat} mask=${mask} seq=${seq} ang=${ang} rad=${rad}`);
+    this.emit(
+      'pad://input',
+      JSON.stringify({
+        mask: mask,
+        bits: bitsOf(mask),
+        seq: seq,
+        seat: seat,
+        /* 没带坐标时给 null，JS 侧据此不覆盖上一次的杆头位置 */
+        ang: ang >= 0 ? ang : null,
+        rad: rad >= 0 ? rad : null
+      })
+    );
   }
 
   private reply(udp: socket.UDPSocket, data: string, peer: socket.NetAddress): void {
@@ -291,6 +434,9 @@ export class PadUdp {
     this.running = false;
     this.port = 0;
     this.masks = [0, 0];
+    this.angs = [-1, -1];
+    this.rads = [-1, -1];
+    this.seatAt = [0, 0];
     return was;
   }
 
@@ -302,6 +448,11 @@ export class PadUdp {
     this.dropped = 0;
     this.lastSeq = -1;
     this.masks = [0, 0];
+    /* ⛔ 极坐标回 -1（"还没收到过"），不是 0：0 是合法角度（正右/回中），
+       回 0 会让浮层把杆头画到正右满行程，比不画更糟（协议 §2.4） */
+    this.angs = [-1, -1];
+    this.rads = [-1, -1];
+    this.seatAt = [0, 0];
     this.lastRecvAt = 0;
     return true;
   }

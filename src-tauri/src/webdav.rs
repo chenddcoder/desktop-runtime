@@ -50,7 +50,8 @@ const MAX_BODY: usize = 64 * 1024 * 1024;
 /// 首选端口（与 Android 插件默认一致）
 const PREFERRED_PORT: u16 = 5990;
 
-fn default_root() -> PathBuf {
+/// 落盘根。`rom.rs` 的卡带目录要挂在它下面（页面读盘只能读这里头），所以是 `pub(crate)`。
+pub(crate) fn default_root() -> PathBuf {
     // 落盘根可被 `ES_FILES_DIR` 覆盖：验收脚本要能指到临时目录，
     // 用户想换个盘（比如放到大容量外置盘）也不用改二进制。
     if let Some(p) = std::env::var("ES_FILES_DIR")

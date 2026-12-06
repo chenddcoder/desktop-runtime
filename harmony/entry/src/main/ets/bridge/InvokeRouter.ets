@@ -3,7 +3,7 @@ import { NapiBridge } from './NapiBridge';
 import { proxyHttp } from './ProxyHttp';
 import { httpDownloadClose, httpDownloadOpen, httpDownloadRead } from './HttpDownload';
 import { EndpointServer } from './EndpointServer';
-import { PadStats, PadUdp } from './PadUdp';
+import { PadHud, PadStats, PadUdp } from './PadUdp';
 
 const DOMAIN = 0x0000;
 const TAG = 'ToupingRouter';
@@ -33,6 +33,11 @@ class VersionResult {
 
 class EmptyArgs {
   port: number = 0;
+}
+
+/** `debug_mcp_set` 的参数 */
+class DebugMcpArgs {
+  on: boolean = false;
 }
 
 function ok(value: string): InvokeResult {
@@ -94,6 +99,14 @@ export class InvokeRouter {
   private endpoint: EndpointServer = new EndpointServer();
   /** 退出应用（由页面注入，ArkTS 里要用 UIAbilityContext.terminateSelf） */
   onExit: () => void = () => {};
+  /**
+   * 调试服务开关（由 Index 注入）。
+   *
+   * ⛔ 不能靠 DebugServer 自己的 HTTP 口来开自己：关掉服务 = close 端口，
+   *    关完之后 5993 不可连，唯一入口就是这条原生桥。设置页那个「调试服务」开关走它。
+   */
+  debugGetMcp: () => boolean = () => false;
+  debugSetMcp: (on: boolean) => Promise<boolean> = (on: boolean) => Promise.resolve(false);
 
   constructor(pad: PadUdp) {
     this.pad = pad;
@@ -149,6 +162,35 @@ export class InvokeRouter {
       case 'es_list_files':
         return fromRust(NapiBridge.listFiles());
 
+      /* ---------------- 卡带推送 UDP 5992（Rust 桥 `rom.rs`） ----------------
+       * Android 上是 `plugin-wasm` 的 `RomModule`；桌面/鸿蒙没有插件，
+       * 协议实现下沉到 Rust（与桌面端逐行一致），这里只做路由。
+       * ⛔ 落盘根沿用 `webdav_set_root` 设的那个（卡带落 `<root>/roms/`），
+       *    否则页面读盘会被 `es_read_file_base64` 的根目录限制挡掉。
+       */
+      case 'rom_start':
+        return fromRust(NapiBridge.romStart(argsJson));
+      case 'rom_stop':
+        return fromRust(NapiBridge.romStop());
+      case 'rom_stats':
+        return fromRust(NapiBridge.romStats());
+      case 'rom_list':
+        return fromRust(NapiBridge.romList(argsJson));
+      case 'rom_load': {
+        const name = nameOf(argsJson);
+        if (!name) {
+          return fail('rom_load: name is empty');
+        }
+        return fromRust(NapiBridge.romLoad(name));
+      }
+      case 'rom_delete': {
+        const name = nameOf(argsJson);
+        if (!name) {
+          return fail('rom_delete: name is empty');
+        }
+        return fromRust(NapiBridge.romDelete(name));
+      }
+
       /* ---------------- 手机手柄 UDP 5991 ---------------- */
       case 'pad_start': {
         const info = await this.pad.start(portOf(argsJson) || 5991);
@@ -158,12 +200,37 @@ export class InvokeRouter {
         const stats: PadStats = this.pad.stats();
         return ok(JSON.stringify(stats));
       }
+      // 浮层快通道（9 字段零计算）：与桌面 `pad.rs::pad_hud`、插件 `padHud` 同形
+      case 'pad_hud': {
+        const hud: PadHud = this.pad.hud();
+        return ok(JSON.stringify(hud));
+      }
       case 'pad_target':
         return ok(JSON.stringify(this.pad.setTarget(targetOf(argsJson))));
       case 'pad_stop':
         return ok(JSON.stringify(this.pad.stop()));
       case 'pad_reset':
         return ok(JSON.stringify(this.pad.reset()));
+
+      /* ---------------- 调试服务开关（设置页用，不依赖 5993） ----------------
+       * ⛔ 关掉 = 真的 close 端口，所以"打开"这条命令必须走原生桥，
+       *    不能指望 HTTP 口自己把自己开起来（那时候它已经不在听了）。
+       */
+      case 'debug_mcp_get':
+      case 'ProcessBridgeModule.debug_mcp_get':
+        return ok(JSON.stringify({ enabled: this.debugGetMcp() }));
+      case 'debug_mcp_set':
+      case 'ProcessBridgeModule.debug_mcp_set': {
+        let on = false;
+        try {
+          const a = JSON.parse(argsJson) as DebugMcpArgs;
+          on = a.on === true;
+        } catch (e) {
+          return fail('bad args: expect {"on":true|false}');
+        }
+        const next = await this.debugSetMcp(on);
+        return ok(JSON.stringify({ enabled: next }));
+      }
 
       /* ---------------- DLNA 投屏接收（DMR，Rust 桥） ---------------- */
       // SSDP 用 MulticastSocket 语义（Rust 侧 socket2 join），只需 INTERNET 权限；
@@ -238,6 +305,17 @@ function targetOf(argsJson: string): string {
     const a = JSON.parse(argsJson) as Record<string, string>;
     const t = a['target'];
     return t === undefined || t === null ? '' : String(t);
+  } catch (e) {
+    return '';
+  }
+}
+
+/** `rom_load` / `rom_delete` 的入参：`{"name":"xxx.nes"}` */
+function nameOf(argsJson: string): string {
+  try {
+    const a = JSON.parse(argsJson) as Record<string, string>;
+    const v = a['name'];
+    return v === undefined || v === null ? '' : String(v).trim();
   } catch (e) {
     return '';
   }

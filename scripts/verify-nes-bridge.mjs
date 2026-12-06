@@ -16,7 +16,21 @@
  */
 import { createServer } from 'node:http'
 import { createSocket } from 'node:dgram'
-import { mkdirSync, writeFileSync, readFileSync, readdirSync, statSync, rmSync, unlinkSync } from 'node:fs'
+import {
+  mkdirSync,
+  writeFileSync,
+  readFileSync,
+  readdirSync,
+  statSync,
+  rmSync,
+  unlinkSync,
+  // 卡带落盘五步（`.part` → fsync → 回读 → rename → fsync 目录）要这几个
+  openSync,
+  writeSync,
+  fsyncSync,
+  closeSync,
+  renameSync,
+} from 'node:fs'
 import { networkInterfaces, tmpdir } from 'node:os'
 import path from 'node:path'
 
@@ -24,6 +38,14 @@ const ROOT = path.join(tmpdir(), 'es-desktop-verify', 'es_files')
 const PREFERRED_PORT = 5990
 /** 手机手柄 UDP 端口（与 `src-tauri/src/pad.rs`、手机端 `channel.js` 同一常量） */
 const PAD_PORT = 5991
+/**
+ * 手机投卡带 UDP 端口（与 `src-tauri/src/rom.rs::PREFERRED_PORT`、
+ * 手机端 `channel.js::ROM_UDP_PORT` 同一常量）。
+ * ⛔ 别再往 5990 上加：那条是 WebDAV，2026-12-05 起手机端默认关掉了。
+ */
+const ROM_PORT = 5992
+/** 卡带落盘目录：与 Rust `rom_dir()` 同一处（`<root>/roms`），否则 `rom_load` 与页面读不到 */
+const ROM_DIR = path.join(ROOT, 'roms')
 
 let emit = async () => {}
 let server = null
@@ -431,6 +453,11 @@ export async function putPadUdp(opts = {}) {
 }
 
 export function padStats() {
+  /*
+   * 字段名与插件 `PadModule.padStats()` / Rust `pad.rs::PadStats` 同名同义 ——
+   * 前端 `pad-hud-fields.ts::applyHudFields` 一份解析吃三处，⛔ 改名要同步三处。
+   */
+  const ago = pad.lastRecvAt ? Date.now() - pad.lastRecvAt : 0
   return {
     running: !!pad.sock,
     port: pad.port,
@@ -438,10 +465,506 @@ export function padStats() {
     applied: pad.applied,
     seqGap: pad.seqGap,
     dropped: pad.dropped,
-    lastRecvAgoMs: pad.lastRecvAt ? Date.now() - pad.lastRecvAt : 0,
+    lastRecvAgoMs: ago,
     mask: pad.mask,
+    mask0: pad.mask,
+    mask1: 0,
+    ang0: -1,
+    rad0: -1,
+    ang1: -1,
+    rad1: -1,
+    seat0On: ago < 3000 && pad.recv > 0,
+    seat1On: false,
+    seat2Ok: true,
     target: pad.target,
     error: pad.error,
+  }
+}
+
+/**
+ * 浮层快通道（9 字段零计算）—— 复刻 `pad.rs::pad_hud` / 插件 `padHud()`。
+ *
+ * ⛔ 这里不做任何统计：诊断数字归 `pad_stats`（`Play.vue` 2 s 一拍）。
+ */
+export function padHud() {
+  const ago = pad.lastRecvAt ? Date.now() - pad.lastRecvAt : 0
+  return {
+    m0: pad.mask,
+    m1: 0,
+    g0: -1,
+    r0: -1,
+    on0: ago < 3000 && pad.recv > 0,
+    on1: false,
+    run: !!pad.sock,
+    recv: pad.recv,
+    ago,
+  }
+}
+
+
+/* ---------------- 手机投卡带 UDP 5992（复刻 `src-tauri/src/rom.rs`） ----------------
+ *
+ * 协议（上行 `NESR` / 下行 `ROM`，逐字对齐 `plugin-wasm` 的 `RomModule.java`）：
+ *   NESR BEGIN <size> <crc32hex> <chunks> <nameBase64>\n
+ *   NESR DATA <seq> <off>\n<binary body>
+ *   NESR END\n
+ *   NESR PING\n
+ *   ROM BEGIN ok <name> | ROM BEGIN err <reason>
+ *   ROM ACK <seq>
+ *   ROM END ok <crc32hex> | ROM END err <reason> | ROM END err missing <n> <seq,...>
+ *   ROM PONG <ver> idle|busy
+ *
+ * ⚠️ 同样不是"再造一个后端"：桌面壳跑的是 Rust 那份，这里复刻是为了让 headless
+ *    验收能真的走一遍「手机推盘 → 分片 → ack → 落盘 → 列表/读回」。
+ *    ⛔ 协议或落盘纪律改一边必须同步另一边（文档 `docs/NES快应用适配.md` §4）。
+ */
+
+/** 与 `rom.rs::crc32` 同一张表同一个多项式（IEEE 802.3），别换成别的变体 */
+const CRC_TABLE = (() => {
+  const t = new Uint32Array(256)
+  for (let i = 0; i < 256; i += 1) {
+    let c = i
+    for (let k = 0; k < 8; k += 1) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1
+    t[i] = c >>> 0
+  }
+  return t
+})()
+
+function crc32(buf) {
+  let c = 0xffffffff
+  for (let i = 0; i < buf.length; i += 1) c = CRC_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8)
+  return (c ^ 0xffffffff) >>> 0
+}
+
+/**
+ * 落盘名归一 —— **必须与 Java `RomModule.safeName` / Rust `rom.rs::safe_name` 逐字一致**。
+ * ⛔ 顺序是「先截 64 字符再补 `.nes`」，所以最长 68 字符。反过来会把扩展名截成 `.ne`，
+ *    手机端按原名去重永远对不上（单测已钉住这条）。
+ */
+const MAX_NAME = 64
+function safeName(raw) {
+  let s = String(raw || '')
+  const cut = s.lastIndexOf('/')
+  if (cut >= 0) s = s.slice(cut + 1)
+  s = s.replace(/[\\/:*?"<>|\x00-\x1f]/g, '_').trim()
+  if (!s || s === '.' || s === '..') return 'rom.nes'
+  const chars = Array.from(s)
+  if (chars.length > MAX_NAME) s = chars.slice(0, MAX_NAME).join('')
+  if (!/\.(nes|rom)$/i.test(s)) s += '.nes'
+  return s
+}
+
+/** 卡带通道状态（字段名与 `rom.rs::RomStats` 的 camelCase 序列化一致） */
+const rom = {
+  sock: null,
+  port: 0,
+  recv: 0,
+  acks: 0,
+  dups: 0,
+  bad: 0,
+  lastRecvAt: 0,
+  /** 进行中的会话；`null` = 没有在传 */
+  session: null,
+  doneName: '',
+  doneSize: 0,
+  doneCrc: 0,
+  doneAt: 0,
+  err: '',
+  dir: ROM_DIR,
+}
+
+function romInfo() {
+  return { ok: !!rom.sock, port: rom.port, dir: rom.dir, error: rom.err }
+}
+
+/** 目录里的卡带（mtime 新→旧，同刻按名字升序 —— 与 Rust `list_entries` 同排序） */
+function romEntries() {
+  let names = []
+  try {
+    names = readdirSync(ROM_DIR)
+  } catch (_e) {
+    return []
+  }
+  const out = []
+  for (const n of names) {
+    if (n.endsWith('.part')) continue // 半截文件永远不算「一盘卡带」
+    const p = path.join(ROM_DIR, n)
+    let st = null
+    try {
+      st = statSync(p)
+    } catch (_e) {
+      continue
+    }
+    if (!st.isFile()) continue
+    out.push({ name: n, path: p, size: st.size, mtimeMs: Math.floor(st.mtimeMs) })
+  }
+  out.sort((a, b) => (b.mtimeMs - a.mtimeMs) || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+  return out
+}
+
+/**
+ * 落盘五步：`.part` → fsync → 回读验长度+CRC → rename → fsync(目录)。
+ * 少一步都会留下「大小非零、内容半截」的文件：快应用读到残字节 → 内核当坏卡带白屏，
+ * 而目录列表里它看起来完全正常。与 Rust `write_rom()` 逐行对应。
+ */
+function writeRom(sess) {
+  mkdirSync(ROM_DIR, { recursive: true })
+  const final = path.join(ROM_DIR, sess.name)
+  const part = final + '.part'
+  const fd = openSync(part, 'w')
+  try {
+    writeSync(fd, sess.buf, 0, sess.buf.length, 0)
+    fsyncSync(fd)
+  } finally {
+    closeSync(fd)
+  }
+  const back = readFileSync(part)
+  if (back.length !== sess.buf.length) throw new Error(`回读长度不符 ${back.length}/${sess.buf.length}`)
+  const want = sess.crc || crc32(sess.buf)
+  if (crc32(back) !== want) throw new Error('回读 CRC 不符')
+  renameSync(part, final)
+  try {
+    const dfd = openSync(ROM_DIR, 'r')
+    try {
+      fsyncSync(dfd)
+    } finally {
+      closeSync(dfd)
+    }
+  } catch (_e) {
+    /* 某些文件系统不支持对目录 fsync：内容已经 rename 成功，不致命 */
+  }
+  return final
+}
+
+function reply(sock, rinfo, text) {
+  if (Buffer.byteLength(text, 'utf8') > 512) throw new Error('reply 超长: ' + text)
+  try {
+    sock.send(text, rinfo.port, rinfo.address)
+  } catch (_e) {
+    /* 对端已走 */
+  }
+}
+
+function onBegin(sock, rinfo, f) {
+  /*
+   * ⛔ 这里是 **5** 段（含命令名）：BEGIN / size / crc / chunks / name。
+   *    写成 6 的话每一次推盘都会被拒，而手机端只看得到「电视不回 BEGIN」。
+   */
+  if (f.length < 5) {
+    reply(sock, rinfo, `ROM BEGIN err 参数不全 ${f.length}`)
+    return
+  }
+  const size = Number(f[1])
+  const crc = parseInt(f[2], 16)
+  const chunks = Number(f[3])
+  const name = safeName(Buffer.from(f[4], 'base64').toString('utf8'))
+  if (!Number.isFinite(size) || size < 16 || size > 4 * 1024 * 1024) {
+    reply(sock, rinfo, `ROM BEGIN err 大小超限 ${f[1]}`)
+    return
+  }
+  if (!Number.isFinite(chunks) || chunks === 0) {
+    reply(sock, rinfo, `ROM BEGIN err 分片数不对 ${f[3]}`)
+    return
+  }
+  rom.session = {
+    name,
+    size,
+    crc: Number.isFinite(crc) ? crc >>> 0 : 0,
+    chunks,
+    buf: Buffer.alloc(size),
+    got: new Array(chunks).fill(false),
+    count: 0,
+  }
+  rom.err = ''
+  reply(sock, rinfo, `ROM BEGIN ok ${name}`)
+}
+
+function onData(sock, rinfo, f, pkt, nl) {
+  const body = pkt.subarray(nl + 1)
+  const sess = rom.session
+  if (!sess) {
+    reply(sock, rinfo, 'ROM DATA err nosession')
+    return
+  }
+  if (f.length < 3) {
+    rom.bad += 1
+    reply(sock, rinfo, `ROM DATA err 头不全 ${f.length}`)
+    return
+  }
+  const seq = Number(f[1])
+  const off = Number(f[2])
+  if (!Number.isInteger(seq) || seq < 0 || !Number.isInteger(off) || off < 0) {
+    rom.bad += 1
+    reply(sock, rinfo, 'ROM DATA err 序号解析失败')
+    return
+  }
+  if (body.length === 0 || off + body.length > sess.size || seq >= sess.got.length) {
+    rom.bad += 1
+    reply(sock, rinfo, `ROM DATA err 越界 seq=${seq} off=${off} n=${body.length}`)
+    return
+  }
+  body.copy(sess.buf, off)
+  /* 重复包：覆盖已经做过了，这里只记账再 ack 一次（幂等 —— 手机端丢 ack 会重发） */
+  const fresh = !sess.got[seq]
+  if (fresh) {
+    sess.got[seq] = true
+    sess.count += 1
+    rom.acks += 1
+  } else {
+    rom.dups += 1
+  }
+  /* 回执越早越好：手机侧 800ms 等不到就认为「没样本」 */
+  reply(sock, rinfo, `ROM ACK ${seq}`)
+}
+
+function onEnd(sock, rinfo) {
+  const sess = rom.session
+  if (!sess) {
+    reply(sock, rinfo, 'ROM END err nosession')
+    return
+  }
+  const missing = sess.chunks - sess.count
+  if (missing > 0) {
+    /* 会话留着：手机端按缺失清单补片后还会再发一次 END */
+    const list = []
+    for (let i = 0; i < sess.got.length && list.length < 12; i += 1) {
+      if (!sess.got[i]) list.push(i)
+    }
+    rom.err = `缺 ${missing}/${sess.chunks} 片`
+    reply(sock, rinfo, `ROM END err missing ${missing} ${list.join(',')}`)
+    return
+  }
+  const got = crc32(sess.buf)
+  if (sess.crc !== 0 && got !== sess.crc) {
+    rom.session = null
+    rom.err = `CRC 不符（收到 ${got.toString(16)}，应 ${sess.crc.toString(16)}）`
+    reply(sock, rinfo, `ROM END err crc ${got.toString(16).padStart(8, '0')}`)
+    return
+  }
+  try {
+    writeRom(sess)
+  } catch (e) {
+    rom.session = null
+    rom.err = String((e && e.message) || e)
+    reply(sock, rinfo, 'ROM END err write')
+    return
+  }
+  rom.session = null
+  rom.doneName = sess.name
+  rom.doneSize = sess.size
+  rom.doneCrc = got
+  rom.doneAt = Date.now()
+  rom.err = ''
+  reply(sock, rinfo, `ROM END ok ${got.toString(16).padStart(8, '0')}`)
+}
+
+function onRomPacket(buf, rinfo) {
+  const nl = buf.indexOf(0x0a)
+  if (nl < 0) {
+    rom.bad += 1
+    return
+  }
+  const head = buf.subarray(0, nl).toString('utf8')
+  if (!head.startsWith('NESR ')) {
+    // 不是我们的协议：静默丢弃（5992 上也可能有别的探测器在敲）
+    rom.bad += 1
+    return
+  }
+  const f = head.slice(5).trim().split(' ').filter((x) => x !== '')
+  rom.recv += 1
+  rom.lastRecvAt = Date.now()
+  switch (f[0]) {
+    case 'PING':
+      reply(rom.sock, rinfo, `ROM PONG 1 ${rom.session ? 'busy' : 'idle'}`)
+      return
+    case 'BEGIN':
+      onBegin(rom.sock, rinfo, f)
+      return
+    case 'DATA':
+      onData(rom.sock, rinfo, f, buf, nl)
+      return
+    case 'END':
+      onEnd(rom.sock, rinfo)
+      return
+    default:
+      rom.bad += 1
+  }
+}
+
+async function startRom() {
+  if (rom.sock) return romInfo()
+  mkdirSync(ROM_DIR, { recursive: true })
+  for (let p = ROM_PORT; p < ROM_PORT + 10; p += 1) {
+    const sock = createSocket('udp4')
+    const ok = await new Promise((resolve) => {
+      sock.once('error', () => resolve(false))
+      sock.bind(p, '0.0.0.0', () => resolve(true))
+    })
+    if (!ok) {
+      try {
+        sock.close()
+      } catch (_e) {
+        /* ignore */
+      }
+      continue
+    }
+    sock.on('message', onRomPacket)
+    rom.sock = sock
+    rom.port = p
+    rom.err = ''
+    console.log(`[bridge] 卡带 UDP 已起: 0.0.0.0:${p} → ${ROM_DIR}`)
+    return romInfo()
+  }
+  rom.err = '没有可用端口（5992-6001 全被占）'
+  return romInfo()
+}
+
+function romStats() {
+  const s = rom.session
+  return {
+    running: !!rom.sock,
+    port: rom.port,
+    hasSession: !!s,
+    name: s ? s.name : '',
+    size: s ? s.size : 0,
+    got: s ? s.count : 0,
+    chunks: s ? s.chunks : 0,
+    percent: s && s.chunks ? Math.round((s.count / s.chunks) * 100) : 0,
+    recv: rom.recv,
+    acks: rom.acks,
+    dups: rom.dups,
+    bad: rom.bad,
+    err: rom.err,
+    lastRecvAgoMs: rom.lastRecvAt ? Date.now() - rom.lastRecvAt : 0,
+    doneName: rom.doneName,
+    doneSize: rom.doneSize,
+    doneCrc: rom.doneCrc,
+    doneAgoMs: rom.doneAt ? Date.now() - rom.doneAt : 0,
+    dir: rom.dir,
+  }
+}
+
+function romListOf(offset, limit) {
+  const all = romEntries()
+  const total = all.length
+  const off = Math.max(0, Math.min(Number(offset) || 0, total))
+  const lim = Math.min(Number(limit) || 200, 500)
+  const page = all.slice(off, off + lim)
+  /* CRC：本页头 8 盘现算，其余给 0 = 「还没算」（⛔ 0 不能当校验依据） */
+  let budgetFiles = 8
+  let budgetBytes = 8 * 1024 * 1024
+  const crcs = page.map((e) => {
+    if (budgetFiles <= 0 || budgetBytes < e.size) return 0
+    const c = crc32(readFileSync(e.path))
+    budgetFiles -= 1
+    budgetBytes -= e.size
+    return c
+  })
+  return {
+    count: total,
+    offset: off,
+    limit: lim,
+    names: page.map((e) => e.name).join('|'),
+    sizes: page.map((e) => e.size).join('|'),
+    crcs: crcs.join('|'),
+    mtimes: page.map((e) => e.mtimeMs).join('|'),
+    dir: ROM_DIR,
+  }
+}
+
+/**
+ * 模拟手机推一盘卡带（scenario 的 `{ "bridge": "putRomUdp" }` 用）。
+ *
+ * 与真机同路径：真 UDP、真分片、真等 ack、真 END。⛔ 不走 WebDAV PUT ——
+ * 那条 2026-12-05 起手机端默认关掉了，用它验等于验了一条已经不存在的路。
+ *
+ * @param {{file?:string, name?:string, chunks?:number, loseSeqs?:number[], hold?:number}} opts
+ *   `loseSeqs` 故意不发这些分片序号，用来验 `ROM END err missing ...` 的补片分支。
+ */
+export async function putRomUdp(opts = {}) {
+  if (!rom.sock) await startRom()
+  if (!rom.sock) throw new Error(rom.err || '卡带端口没起来')
+  const file = opts.file
+    ? path.resolve(opts.file)
+    : path.resolve(import.meta.dirname, '..', '..', 'EsApp', 'esapp-nes', 'verify', 'g2048.nes')
+  const body = readFileSync(file)
+  const name = safeName(opts.name || path.basename(file))
+  const chunk = Math.max(256, Number(opts.chunks) || 1200)
+  const chunks = Math.ceil(body.length / chunk)
+  const sum = crc32(body)
+  const lose = new Set(opts.loseSeqs || [])
+
+  const client = createSocket('udp4')
+  const replies = []
+  const waiters = []
+  client.on('message', (b) => {
+    const t = b.toString('utf8').trim()
+    replies.push(t)
+    for (const w of waiters.splice(0)) w(t)
+  })
+  const send = (text, bin) =>
+    new Promise((resolve) => {
+      const payload = bin ? Buffer.concat([Buffer.from(text, 'utf8'), bin]) : Buffer.from(text, 'utf8')
+      client.send(payload, rom.port, '127.0.0.1', () => resolve())
+    })
+  /** 等一条匹配的回执；超时就返回 null（验收里要能分辨「没回」和「回错了」） */
+  const waitFor = (re, ms) =>
+    new Promise((resolve) => {
+      const hit = replies.find((t) => re.test(t))
+      if (hit) return resolve(hit)
+      const timer = setTimeout(() => resolve(null), ms)
+      const w = (t) => {
+        if (re.test(t)) {
+          clearTimeout(timer)
+          resolve(t)
+        } else {
+          waiters.push(w)
+        }
+      }
+      waiters.push(w)
+    })
+
+  const headers = [
+    `NESR BEGIN ${body.length} ${sum.toString(16).padStart(8, '0')} ${chunks} ` +
+      `${Buffer.from(name, 'utf8').toString('base64')}\n`,
+  ]
+  const begin = await (async () => {
+    const p = waitFor(/^ROM BEGIN/, 1500)
+    await send(headers[0])
+    return p
+  })()
+  if (!begin || !begin.startsWith('ROM BEGIN ok')) {
+    client.close()
+    throw new Error('BEGIN 被拒: ' + begin)
+  }
+
+  /* 窗口 24：与手机端 `channel.js` 同节奏，太快会砸爆对端接收队列 */
+  const missing = []
+  for (let i = 0; i < chunks; i += 1) {
+    if (lose.has(i)) {
+      missing.push(i)
+      continue
+    }
+    const off = i * chunk
+    const piece = body.subarray(off, Math.min(off + chunk, body.length))
+    const ack = waitFor(new RegExp('^ROM ACK ' + i + '$'), 1200)
+    await send(`NESR DATA ${i} ${off}\n`, piece)
+    const got = await ack
+    if (!got) throw new Error(`分片 ${i} 没有 ack`)
+  }
+
+  const endP = waitFor(/^ROM END/, 2000)
+  await send('NESR END\n')
+  const end = await endP
+  client.close()
+  return {
+    name,
+    size: body.length,
+    crc: sum,
+    chunks,
+    missing,
+    endReply: end,
+    replies: replies.length,
   }
 }
 
@@ -538,6 +1061,44 @@ export async function invoke(cmd, args) {
       pad.sock = null
       pad.port = 0
       pad.mask = 0
+      return was
+    }
+    case 'pad_hud':
+      return padHud()
+    /* ---- 手机投卡带 UDP 5992（与 `rom.rs` 的命令面同形） ---- */
+    case 'rom_start':
+      return startRom()
+    case 'rom_stats':
+      return romStats()
+    case 'rom_list':
+      return romListOf(args && args.offset, args && args.limit)
+    case 'rom_load': {
+      const n = safeName(String((args && args.name) || ''))
+      const p = path.join(ROM_DIR, n)
+      if (!p.startsWith(ROM_DIR)) throw new Error('拒绝读取卡带目录之外的文件')
+      return readFileSync(p).toString('base64')
+    }
+    case 'rom_delete': {
+      const n = safeName(String((args && args.name) || ''))
+      try {
+        unlinkSync(path.join(ROM_DIR, n))
+        return true
+      } catch (_e) {
+        return false
+      }
+    }
+    case 'rom_stop': {
+      const was = !!rom.sock
+      if (rom.sock) {
+        try {
+          rom.sock.close()
+        } catch (_e) {
+          /* 已关 */
+        }
+      }
+      rom.sock = null
+      rom.port = 0
+      rom.session = null
       return was
     }
     case 'pad_reset':

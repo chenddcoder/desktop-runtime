@@ -66,14 +66,78 @@ set_buttons(mask) / run_frame(n) / fb()
 
 手机小程序写死 5991，桌面壳没有 `PadModule` 就只能走 5990 落盘那条慢通道（100ms+）。
 
-协议与小程序 `utils/cast/channel.js` 逐字一致：
+协议与小程序 `utils/cast/channel.js` 逐字一致（**v2**，见 `EsApp/esapp-nes/docs/手机手柄-通讯协议.md`）：
 
 ```text
-手机 → 电视  "seq,mask,t"    ASCII
-电视 → 手机  "ack,seq"       ping 回 "ack,-1"
+手机 → 电视  "seq,mask"                    1P（旧手机只发两段）
+             "seq,mask,t"                   t = 手机毫秒戳，只进日志
+             "seq,mask,t,seat"              seat = 0/1（新手机才发）
+             "seq,mask,t,seat,ang,rad"      v2 摇杆极坐标（成对、必须跟在 seat 后）
+电视 → 手机  "ack,seq[,seat]"               原样回传序号 + 实际座位
+探活         "ping" → "ack,-1,2"            2 = 支持的座位数
 ```
 
-命令：`pad_start` / `pad_stats` / `pad_target` / `pad_stop` / `pad_reset`；事件 `pad://input`。
+命令：`pad_start` / `pad_stats` / `pad_hud` / `pad_target` / `pad_stop` / `pad_reset`；
+事件 `pad://input`（`{mask, bits, seq, seat, ang, rad}`，没带坐标时 `ang/rad` 为 null）。
+
+- **`pad_hud`** 是「Vue 兜底版浮层」的快通道：只 9 个字段、零计算
+  （`m0/m1/g0/r0/on0/on1/run/recv/ago`），浮层 60 ms 一拉；诊断数字仍走 `pad_stats`
+  （`Play.vue` 里 2 s 一拍）。桌面 `pad.rs::pad_hud`、鸿蒙 `PadUdp.hud()`、插件
+  `PadModule.padHud()` 三者同形，前端 `pad-hud-fields.ts::applyHudFields` 一份解析吃三处
+  —— ⛔ 字段名改一处要同步三处。
+- ⛔⛔ **桌面/鸿蒙永远走 Vue 兜底版，不会有插件那块原生浮层**（2026-12-06 插件 v147 起
+  Android 上「按键指示」整块下沉到插件 View：`PadHudView` 挂 `WasmView.getRootView()`，
+  UDP → Canvas 全程同进程、零桥）。桌面壳是 Tauri webview、鸿蒙是 ArkWeb，**都没有那块
+  FrameLayout 可挂**，也没有 `PadModule`，所以 `padHudShow()` 在两端恒 false、
+  `hudNative` 恒 false —— 这是设计内的第三种正常情况，不是故障。
+  在那之前别去"给桌面也做一块原生浮层"：兜底版读数已经是 60 ms 同频（`pad_hud` +
+  极坐标 `g0/r0`），肉眼分不出来，多一层原生反而多一处两套坐标要对齐。
+- **极坐标口径**（协议 §2.4）：`ang` 0..359 是**视觉角度**（0=右、90=上），`rad` 0..100 是
+  行程百分比；`-1` 才是"还没收到过"，**`0` 是合法值**（正右/回中）。
+  成对规则：只有 `ang` 没有 `rad` ⇒ 整对当没带（只画角度会让杆头卡在最外圈）。
+- **推事件的判据是「位图变了 **或** 这一包带了坐标」**，不是只看位图：摇杆在死区边缘
+  来回时方向位不变，只按位图推会让杆头僵在第一次的角度上。松手后手机仍按 20 Hz 发
+  中立包（不带坐标），那些才是要挡掉的噪音。
+- **在线判据按座算**（3 s 租约）：拿全局"最近收包时刻"顶会让 2P 松手走人后一直显示在线。
+
+### 4. `rom.rs`（新）：UDP 5992（手机投卡带）
+
+⛔ **这条通道不通，桌面/鸿蒙一盘卡带都进不来**（2026-12-06 陈兄）。
+
+手机小程序把「投卡带」整条链改成了 UDP 5992（`vue-ai-wechat/utils/cast/channel.js::pushRomUdp`），
+WebDAV 那条在 `config/features.js` 里默认关掉了；而 5992 在 Android 上靠 `plugin-wasm` 的
+`RomModule` 听 —— 桌面壳和鸿蒙壳都没有这个插件，于是端口没人应，手机收到 ICMP
+port unreachable，报「电视没接包」。
+
+协议与 `RomModule.handle/onBegin/onData/onEnd` **逐字一致**（改这里要同步手机端）：
+
+```text
+上行  NESR BEGIN <size> <crc32hex> <chunks> <nameBase64>\n
+      NESR DATA <seq> <off>\n<二进制正文>
+      NESR END\n
+      NESR PING\n
+下行  ROM BEGIN <ok|err> [原因]
+      ROM ACK <seq>
+      ROM END <ok|err> <crc32hex> | err missing <数量> <序号,...>
+      ROM PONG <ver> idle|busy
+```
+
+命令：`rom_start` / `rom_stop` / `rom_stats` / `rom_list` / `rom_load` / `rom_delete`。
+返回体字段与插件 `romStats` / `romList` **同名同义**（`hasSession`、`doneName`、
+`names|sizes|crcs|mtimes` 四条 `|` 拼串），所以 `src/cast/rom-udp.ts` 只按
+`IS_DESKTOP` 分叉，字段一个都不用翻译。
+
+两端的实现：
+
+| 宿主 | 实现 | 暴露方式 |
+| --- | --- | --- |
+| 桌面 Tauri | `src-tauri/src/rom.rs` | `#[tauri::command]` |
+| 鸿蒙 HAP | `harmony-bridge/src/rom.rs`（由其移植，只改落盘根取哪、去掉 tauri 属性） | `#[napi]` → `NapiBridge.rom*` → `InvokeRouter` 的 `rom_*` |
+
+落盘根与 WebDAV 同一个（桌面 `<app_data>/es_files`、鸿蒙 `webdav_set_root` 传的沙箱目录），
+卡带落它下面的 `roms/`：页面读盘走 `es_read_file_base64`，**只允许读落盘根以内**，
+换个目录就是「传得上、打不开」。
+
 
 ## ⛔ 桌面端与 Android 端在 JS 层是**相反**的
 
@@ -98,16 +162,40 @@ node ../_tool/verify-web.mjs . --serve \
   --scenario verify/scenario-desktop.json \
   --bridge ../../desktop-runtime/scripts/verify-nes-bridge.mjs \
   --init-js ../../desktop-runtime/scripts/desktop-tauri-mock.js
-# → 26 项全绿（含 eng=web-wasm、UDP START 进模拟器、松手抬起）
+# → 27 项全绿（含 eng=web-wasm、UDP START 进模拟器、松手抬起、5992 推盘自动开局）
+
+# 卡带通道（UDP 5992）：**纯 Node，不需要 Chrome** —— 真 socket 从「手机那一侧」推一盘
+node desktop-runtime/scripts/verify-rom-udp.mjs
+# → 30 项全绿（BEGIN 5 段、1200B 分片 + ack、整文件 CRC32、落盘五步无 .part、
+#            rom_list 四列并列编码、rom_load 逐字节相同、缺片 missing 清单、幂等删除）
 
 # Rust 侧协议层
 cd desktop-runtime/src-tauri && cargo test --bin quickapp-desktop pad::
-# → 4 passed（含真起 UDP socket 的 roundtrip）
+# → 5 passed（含 v2 极坐标解析、真起 UDP socket 的 roundtrip）
 
-# 常规回归
+# 卡带通道（5992）：桌面与鸿蒙是同一份 rom.rs 的两个副本，任一侧跑通即协议通
+cd desktop-runtime/src-tauri && cargo test --bin quickapp-desktop rom::
+cd desktop-runtime/harmony-bridge && OHOS_NDK_HOME=<devEco>/sdk/default/openharmony/native \
+  NAPI_BUILD_TARGET_NAME=quickapp_bridge cargo test rom::
+# → 5 passed（safeName 与 Java 对齐、CRC32 标准向量、BEGIN 头 5 段、
+#             missing 清单格式、真 socket 往返落盘后逐字节相同）
+
+# 常规回归（不带 bridge = 纯 web runtime）
 node ../_tool/verify-web.mjs . --serve --scenario verify/scenario.json      # 33
 node ../_tool/verify-web.mjs . --serve --scenario verify/scenario-grid.json # 17
 ```
+
+### 真壳联调（自动化覆盖不到的那一段）
+
+上面跑的是「Node 复刻的后端 + headless 页面」。**真壳 + 真手机**只需手工确认三件事：
+
+1. **端口真在听**：起桌面壳（鸿蒙装 HAP）→ 手机「投屏」页选一盘 → 电视端应**直接进游戏**。
+   没反应先看外壳日志有没有 `卡带 UDP 已起: 0.0.0.0:5992`。
+   ⛔ 端口顺延时日志里会是 5993+，地址一律信返回值，别照文档写死 5992。
+2. **落盘真在里面**：`<app_data>/es_files/roms/` 下应出现那盘，且**目录里没有 `.part` 残留**。
+   有 `.part` = 写盘五步中途失败（fsync / rename），查磁盘空间与权限。
+3. **自检屏**：首页 MENU → 自检屏「卡带通道」应为 ok；显示「5992 未起」说明外壳是旧包
+   （没有 `rom_*` 命令），不是手机的问题。
 
 ## 踩过的坑
 
@@ -120,12 +208,19 @@ node ../_tool/verify-web.mjs . --serve --scenario verify/scenario-grid.json # 17
    canvas 节点晚到一次就永久黑屏，而帧泵的「每 200ms 补挂」重试会被那个标志挡住。
 4. **桌面 `padUdp.recv` 是 Rust 侧计数**，判活只能用 `lastRecvAgoMs`：
    手机松手后仍以 20Hz 发中立包（recv 一直涨），拿「有没有增量」判活会误掉线。
-5. **端口从 5990 / 5991 起可能顺延**（Rust 各扫 40 / 10 个），
+5. **端口从 5990 / 5991 / 5992 起可能顺延**（Rust 各扫 40 / 10 / 10 个），
    地址一律信返回值，别硬编码 —— 硬编码二维码会指向没人监听的端口。
 6. **⛔ 被遮挡的 WKWebView 会把 `setTimeout` 帧泵降频**。验收时窗口若压在别的窗口后面，
    一次 150ms 的单包短按大概率「落在两帧之间」，看上去像手柄没通；真手机是 20Hz 连发，
    所以不是缺陷，但**验收必须持续按住**（`node /tmp/pad-hold.mjs 32 2000` 那种 20Hz×2s）。
-7. **桌面壳的声音要用户手势解锁**：WebKit 的 `AudioContext` 在无手势时恒 suspended，
+7. **卡带落盘必须是「`.part` → fsync → 回读比对长度+CRC → rename → fsync 目录」五步**。
+   少一步都会留下「大小非零、内容半截」的文件：快应用读到残字节，内核当坏卡带直接白屏，
+   而目录列表里它看起来完全正常（`rom_delete` 后重推才好）。桌面与鸿蒙两份 `rom.rs`
+   的 `write_rom()` 逐行相同，别只改一边。
+8. **`safeName` 先截 64 字再补后缀，所以最长是 68 字**（`字`×64 + `.nes`）。
+   与 Java 一致，别"优化"成先判后缀 —— 超过 64 字的原名扩展名一定被截掉，
+   要是顺序反过来就会落成 `xxx.ne`，手机端按原名去重永远对不上。
+9. **桌面壳的声音要用户手势解锁**：WebKit 的 `AudioContext` 在无手势时恒 suspended，
    `unlockAudio` 挂在 `keydown` / `pointerdown` 上，所以**右栏 ♪ 一开始是灰的**，
    `soundOn` 判据 `emu.audio.contextState === 'running'` 恒假。点一下窗口（或按任意键）就出声。
 

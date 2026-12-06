@@ -25,6 +25,13 @@ interface RustBridge {
   webdav_info(): string;
   es_read_file_base64(path: string): string;
   es_list_files(): string;
+  /* 卡带推送 UDP 5992（`harmony-bridge/src/rom.rs`，由 `src-tauri/src/rom.rs` 移植） */
+  rom_start(argsJson: string): string;
+  rom_stop(): string;
+  rom_stats(): string;
+  rom_list(argsJson: string): string;
+  rom_load(name: string): string;
+  rom_delete(name: string): string;
   dlna_set_root(path: string): string;
   dlna_set_local_ip(ip: string): string;
   dlna_start(argsJson: string): string;
@@ -125,6 +132,35 @@ export class NapiBridge {
 
   static listFiles(): string {
     return NapiBridge.guard(() => bridge.es_list_files());
+  }
+
+  /* ---------------- 卡带推送（UDP 5992） ----------------
+   * ⛔ 必须在 `setRoot()` 之后才 `romStart()`：卡带落在 `<落盘根>/roms/`，
+   *    而 `es_read_file_base64` 只允许读落盘根以内。顺序反了就「传得上、打不开」。
+   */
+
+  static romStart(argsJson: string): string {
+    return NapiBridge.guard(() => bridge.rom_start(argsJson));
+  }
+
+  static romStop(): string {
+    return NapiBridge.guard(() => bridge.rom_stop());
+  }
+
+  static romStats(): string {
+    return NapiBridge.guard(() => bridge.rom_stats());
+  }
+
+  static romList(argsJson: string): string {
+    return NapiBridge.guard(() => bridge.rom_list(argsJson));
+  }
+
+  static romLoad(name: string): string {
+    return NapiBridge.guard(() => bridge.rom_load(name));
+  }
+
+  static romDelete(name: string): string {
+    return NapiBridge.guard(() => bridge.rom_delete(name));
   }
 
   /* ---------------- DLNA（投屏接收 DMR） ---------------- */
