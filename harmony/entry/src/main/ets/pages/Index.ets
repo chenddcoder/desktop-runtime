@@ -115,21 +115,40 @@ struct Index {
     };
     /*
      * 调试面开关：默认关，打开后持久到 Preferences（下次启动仍是开）。
-     * 端口始终在听 —— 关着时只有 /debug/ping 与 /debug/mcp 能用，
-     * 否则没有入口把它打开（HAP 没有原生设置页）。
+     *
+     * ⛔ 2026-11-30：开关就是服务生命周期 —— 开着才 listen、关着立刻 close，
+     *    关掉之后 5993 不可连接（陈兄：「关闭就是要停服务」）。
+     *    因此开启入口只能走原生桥 `debug_mcp_set`（投屏小站「设置 → 调试服务」），
+     *    不能再指望 HTTP 口自己把自己打开。
      */
     const debugCtx = this.getUIContext().getHostContext() as common.UIAbilityContext;
     this.debug.enabled = loadMcpEnabled(debugCtx);
     this.debug.onToggled = (on: boolean) => {
       saveMcpEnabled(debugCtx, on);
     };
-    this.debug.start().then((port: number) => {
-      dlog('boot', port > 0
-        ? `debug http://127.0.0.1:${port}/debug/ping (mcp ${this.debug.enabled ? 'on' : 'off'})`
-        : 'debug server off');
-    }).catch((e: BusinessError) => {
-      dlog('boot', `debug server failed: ${e.message}`);
-    });
+    /* 桥接：设置页读/写开关。写入后以真实监听结果为准落盘（监听失败就别显示"已开启"） */
+    this.router.debugGetMcp = () => this.debug.enabled;
+    this.router.debugSetMcp = (on: boolean): Promise<boolean> => {
+      return this.debug.setEnabled(on).then((next: boolean) => {
+        saveMcpEnabled(debugCtx, next);
+        return next;
+      });
+    };
+    /*
+     * ⛔ 开关就是服务生命周期：只有开着才 listen；关着时 5993 根本不存在。
+     *    所以这里不能无条件 start() —— 那等于把"默认关"变成"默认占端口"。
+     */
+    if (this.debug.enabled) {
+      this.debug.start().then((port: number) => {
+        dlog('boot', port > 0
+          ? `debug http://127.0.0.1:${port}/debug/ping (mcp on)`
+          : 'debug server off');
+      }).catch((e: BusinessError) => {
+        dlog('boot', `debug server failed: ${e.message}`);
+      });
+    } else {
+      dlog('boot', 'debug server off (mcp disabled)');
+    }
 
     // 落盘根：鸿蒙沙箱路径推断不出来，必须由 Ability 上下文提供
     const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
@@ -176,7 +195,8 @@ struct Index {
       this.resizeTimer = -1;
     }
     this.pad.stop();
-    this.debug.stop();
+    // stop() 现在是 async（要真正 close 监听 socket），这里不等它 —— 页面已经在销毁
+    this.debug.stop().catch(() => {});
   }
 
   /** Web 组件区域变化 → 节流通知页面派发 resize，WebScale 会在回调里重算铺满比例 */

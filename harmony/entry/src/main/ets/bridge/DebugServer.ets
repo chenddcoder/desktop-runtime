@@ -19,8 +19,8 @@ const TAG = 'ToupingDebug';
  * 所以在进程内留一个环 + 一个 HTTP 口，本机 `curl` 就能拿到，不依赖任何外部工具。
  *
  * ## 路由（都支持 CORS，只给本机用）
- *   GET  /debug/ping                       → {"ok":true,"t":...}（关着也能用）
- *   GET  /debug/mcp[?on=1|0]               → 查/改调试面开关（关着也能用，且**会落盘**）
+ *   GET  /debug/ping                       → {"ok":true,"t":...}
+ *   GET  /debug/mcp[?on=1|0]               → 查/改调试面开关（改完**会落盘**；关 = 立即 close）
  *   GET  /debug/log?limit=200&since=<ms>    → 最近日志（since=0 表示全量）
  *   GET  /debug/shot                       → image/png（当前窗口截图）
  *   GET  /debug/stat                       → 手柄读数 + 页面地址 + 运行时长
@@ -31,9 +31,11 @@ const TAG = 'ToupingDebug';
  *   POST /mcp                              → MCP JSON-RPC（initialize / tools/list / tools/call）
  *       tools: screenshot / logs / eval_js / pad_stats / click / key / deeplink
  *
- * ## 开关（默认关）
- * 开关存在 Preferences（`DebugConfig.ets`），默认 **关**。关着时除 ping / mcp 两个路由
- * 之外一律 403 —— 端口本身必须在听，否则没有任何入口能把开关打开。
+ * ## 开关（默认关 = 不监听）
+ * 开关存在 Preferences（`DebugConfig.ets`），默认 **关**。
+ * ⛔ 2026-11-30 起：**关就是真关** —— 不 listen、不占 5993，关的时候立刻 `close()`。
+ *    开启入口不再依赖这个 HTTP 口，改走原生桥 `invoke('debug_mcp_set', {on:1})`
+ *    （投屏小站「设置 → 调试服务」），见 `InvokeRouter`。否则关了之后就没有任何入口再打开。
  * ⛔ 绑定 127.0.0.1：这是调试面，绝不能开到局域网（同一 Wi-Fi 谁都能 eval JS）。
  * ⛔ 不要在请求线程里直接抛异常：连接已经建立，抛出去就是客户端干等，统一回 500。
  */
@@ -161,11 +163,10 @@ export class DebugServer {
       cb(false, 'eval bridge not installed');
     };
   /**
-   * 调试面总开关（持久化在 Preferences，默认关）。关着时只留
-   * `/debug/ping` 和 `/debug/mcp`（查询/切换），其余一律 403。
+   * 调试面总开关（持久化在 Preferences，默认关）。
    *
-   * ⛔ 端口本身**始终在听**：没有这个口就没法把开关打开（HAP 没有原生设置界面）。
-   *    关着的时候能做的只有「读开关 / 改开关」，拿到 eval 口必须先显式打开。
+   * ⛔ 它是**服务生命周期**，不是门禁：false ⇒ 没在 listen，5993 不可连。
+   *    所以只能通过原生桥改（`debug_mcp_set`），不能指望"关了再发个 HTTP 请求打开"。
    */
   enabled: boolean = false;
   /** 开关变化时回调（Index 负责落盘）；参数是切换后的值 */
@@ -218,16 +219,58 @@ export class DebugServer {
     return bound;
   }
 
-  stop(): void {
-    if (this.server) {
-      try {
-        this.server.off('connect');
-      } catch (e) {
-        // 忽略
-      }
-      this.server = undefined;
-      this.port = 0;
+  /**
+   * 真正关掉监听并释放端口。
+   *
+   * ⛔ 2026-11-30 陈兄：原来"关"只是把 `enabled` 置 false、除 ping/mcp 外回 403 ——
+   *    端口还在听、进程还占着 5993，等于没关。他的要求很明确：关就是停服务。
+   *    所以这里必须 `close()`，让 5993 从 `netstat` 里彻底消失。
+   *    代价是关掉之后没法再用 HTTP 把开关打开，开启入口改走原生桥
+   *    `invoke('debug_mcp_set')`（设置页那个开关），见 InvokeRouter。
+   */
+  async stop(): Promise<void> {
+    const srv = this.server;
+    const oldPort = this.port;
+    this.server = undefined;
+    this.port = 0;
+    if (!srv) {
+      return;
     }
+    try {
+      srv.off('connect');
+    } catch (e) {
+      // 忽略：监听器可能已经被清过
+    }
+    try {
+      await srv.close();
+      hilog.info(DOMAIN, TAG, 'debug server closed (was :%{public}d)', oldPort);
+      dlog('boot', `debug server closed (was :${oldPort})`);
+    } catch (e) {
+      dlog('err', `debug server close failed: ${(e as Error).message}`);
+    }
+  }
+
+  /**
+   * 开关 = 服务生命周期。
+   *
+   * `on=true`  → 先 listen（已在本机有旧实例占着 5993 时按 PORT_SPAN 顺延）
+   * `on=false` → 立即 close，端口释放
+   *
+   * 返回切换后的真实状态：监听失败时 `enabled` 会是 false，调用方据此落盘，
+   * 不能让"设置页显示已开启、实际没在听"这种状态存下来。
+   */
+  async setEnabled(on: boolean): Promise<boolean> {
+    if (on) {
+      this.enabled = true;
+      const port = await this.start();
+      if (port <= 0) {
+        this.enabled = false;
+      }
+    } else {
+      this.enabled = false;
+      await this.stop();
+    }
+    return this.enabled;
   }
 
   /** 页面地址变了就记一下，/debug/stat 里能看到当前跑的是哪个快应用 */
@@ -324,9 +367,22 @@ export class DebugServer {
       }
       this.writeText(client, 200, 'application/json; charset=utf-8',
         `{"ok":true,"enabled":${this.enabled}}`);
+      /*
+       * 关掉之后立刻释放端口 —— 但必须**等这条响应写出去**再 close，
+       * 否则 curl 只会看到连接被重置，以为没关成功。
+       * 150ms 是同一事件循环里写完一个小响应的安全余量（实测 0~20ms 就能写完）。
+       */
+      if (!this.enabled) {
+        setTimeout(() => {
+          this.stop().catch((e: Error) => {
+            dlog('err', `deferred stop failed: ${e.message}`);
+          });
+        }, 150);
+      }
       return;
     }
-    // 关着的时候只放行 ping / 开关本身，其余（日志、截图、eval、MCP）统统拒绝
+    // 兜底门禁：正常流程下 enabled=false 时端口已经关了，走不到这里；
+    // 保留是为了防止"手动 start 了但开关没开"这种半开状态意外放行。
     if (!this.enabled) {
       this.writeText(client, 403, 'application/json; charset=utf-8',
         '{"ok":false,"error":"debug disabled","hint":"GET /debug/mcp?on=1 打开"}');

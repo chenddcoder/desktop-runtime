@@ -57,7 +57,7 @@ export default class EntryAbility extends UIAbility {
      * ⛔ 必须在 loadContent 之前：恢复的 resize 要先于首帧落地。
      * ⛔ 恢复期间它自己会拦住写盘；这之前也别锁比例，锁了 resize 会被系统按比例拒掉。
      */
-    const opt = new WindowStateOptions();
+    const opt: WindowStateOptions = new WindowStateOptions();
     opt.storeName = PREF_STORE;
     opt.saveDebounceMs = SAVE_DEBOUNCE_MS;
     opt.logDomain = DOMAIN;
